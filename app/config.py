@@ -101,11 +101,16 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     # IA (nube, modo online)
     # ------------------------------------------------------------------
-    AI_PROVIDER: str = "internal"            # "internal", "openai", ...
+    # "internal" usa los parsers heurísticos locales. Cualquier otro valor
+    # (ej. "openai") activa el cliente LLM de app/ai/llm_client.py, que
+    # funciona con cualquier API OpenAI-compatible (OpenAI, DeepSeek, GLM,
+    # Groq, OpenRouter, Ollama…): solo hay que ajustar AI_BASE_URL.
+    AI_PROVIDER: str = "internal"
     AI_API_KEY: str = ""
+    AI_BASE_URL: str = "https://api.openai.com/v1"
     AI_MODEL_TEXT: str = "gpt-4o-mini"
     AI_MODEL_VISION: str = "gpt-4o"
-    AI_TIMEOUT_SECONDS: int = 30
+    AI_TIMEOUT_SECONDS: int = 60
 
     # ------------------------------------------------------------------
     # Almacenamiento / archivos

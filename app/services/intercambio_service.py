@@ -27,6 +27,7 @@ from app.models.diagrama import (
     AtributoUML,
     ClaseUML,
     OperacionUML,
+    ParametroOperacionUML,
     RelacionUML,
 )
 from app.models.intercambio import ExportacionDiagrama, ImportacionDiagrama
@@ -35,6 +36,7 @@ from app.repositories.diagrama_repository import (
     ClaseUMLRepository,
     DiagramaRepository,
     OperacionUMLRepository,
+    ParametroOperacionUMLRepository,
     RelacionUMLRepository,
 )
 from app.repositories.intercambio_repository import (
@@ -58,6 +60,7 @@ class IntercambioService:
         self.clases = ClaseUMLRepository(db)
         self.atributos = AtributoUMLRepository(db)
         self.operaciones = OperacionUMLRepository(db)
+        self.parametros = ParametroOperacionUMLRepository(db)
         self.relaciones = RelacionUMLRepository(db)
         self.exportaciones = ExportacionRepository(db)
         self.importaciones = ImportacionRepository(db)
@@ -87,14 +90,14 @@ class IntercambioService:
         if formato_norm not in ("XMI", "XML", "EA"):
             raise ValidationError("Formato no soportado. Use 'XMI', 'XML' o 'EA'")
 
-        # Generar el contenido (import local para evitar ciclos)
+        # Generar el contenido con el formato solicitado:
+        #   XMI / XML → formato propio DevForge (XMI 2.5)
+        #   EA        → XMI 1.1 / UML 1.3 para Enterprise Architect
         from app.utils.xmi_converter import diagrama_a_xmi
 
         formato_interno = "ea" if formato_norm == "EA" else "devforge"
-        contenido = diagrama_a_xmi(diagrama, formato=formato_interno)
-
         try:
-            contenido = diagrama_a_xmi(diagrama)
+            contenido = diagrama_a_xmi(diagrama, formato=formato_interno)
         except Exception as exc:
             raise BadRequestError(
                 f"No se pudo generar el XMI: {exc}"
@@ -295,8 +298,7 @@ class IntercambioService:
                 await self.atributos.create(attr)
                 resumen["atributos_insertados"] += 1
 
-            # 2.2) Operaciones de la clase (sin parámetros por simplicidad;
-            #      si el XMI los trae, se pueden agregar después)
+            # 2.2) Operaciones de la clase (con parámetros si el XMI los trae)
             for i, op_data in enumerate(clase_data.get("operaciones", [])):
                 op = OperacionUML(
                     id_clase=clase.id,
@@ -306,8 +308,24 @@ class IntercambioService:
                     es_estatico=bool(op_data.get("es_estatico", False)),
                     orden=op_data.get("orden", i),
                 )
-                await self.operaciones.create(op)
+                op_creada = await self.operaciones.create(op)
                 resumen["operaciones_insertadas"] += 1
+
+                # 2.3) Parámetros de la operación
+                for j, param_data in enumerate(
+                    op_data.get("parametros", []) or []
+                ):
+                    p_nombre = (param_data.get("nombre") or "").strip()
+                    if not p_nombre:
+                        continue
+                    await self.parametros.create(
+                        ParametroOperacionUML(
+                            id_operacion=op_creada.id,
+                            nombre=p_nombre,
+                            tipo_dato=param_data.get("tipo_dato") or "String",
+                            orden=param_data.get("orden", j),
+                        )
+                    )
 
         # 3) Insertar relaciones (solo si ambas clases existen)
         for rel_data in estructura.get("relaciones", []):

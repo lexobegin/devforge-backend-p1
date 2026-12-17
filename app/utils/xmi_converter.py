@@ -2,23 +2,37 @@
 """
 Conversión entre diagrama de clases (ORM) y XMI/XML.
 
-Soporta DOS formatos de importación:
+Soporta TRES formatos de importación (detección automática):
 
-1. **Formato DevForge AI** (round-trip propio):
-   - Usa namespaces XMI 2.5/UML 2.5 estándar.
-   - `<Class>`, `<Attribute>`, `<Operation>`, `<Association>`.
+1. **Formato DevForge AI** (round-trip propio, XMI 2.5 / UML 2.5):
+   - `<Class>`, `<Attribute>`, `<Operation>`, `<Association>` con
+     multiplicidades y roles.
    - Tipos como atributo `type="String"`.
 
-2. **Formato Enterprise Architect** (XMI 1.1 / UML 1.3):
-   - `<XMI>` con `<UML:Model>` dentro de `<XMI.content>`.
-   - Clases en `<UML:Namespace.ownedElement>` dentro de `<UML:Package>`.
-   - Atributos en `<UML:Classifier.feature>`.
-   - Tipos vía `<UML:TaggedValue tag="type" value="char">`.
-   - Relaciones vía `<UML:Association>` con `<UML:Association.connection>`.
+2. **Enterprise Architect XMI 1.1 / UML 1.3**:
+   - `<XMI>` con `<XMI.content>` y `<UML:Model>` dentro.
+   - Clases en `<UML:Namespace.ownedElement>`, features en
+     `<UML:Classifier.feature>`, tipos vía `<UML:TaggedValue tag="type">`.
+   - Relaciones: `<UML:Association>` (con agregación/composición),
+     `<UML:Generalization>`, `<UML:Dependency>`, `<UML:Abstraction>`
+     (realización) y clases de asociación (Association Class / tabla
+     intermedia M:N) vía taggedValue `associationclass`.
    - Posiciones en `<UML:DiagramElement geometry="Left=..;Top=..">`.
 
-La exportación siempre se hace en el formato DevForge AI (`diagrama_a_xmi`).
-La importación detecta automáticamente el formato (`xmi_a_estructura`).
+3. **XMI 2.1 / 2.5.1 (UML 2.x)** — la opción "XMI 2.1" y "UML 2.5.1"
+   de Enterprise Architect 15+ y otros modelos UML 2:
+   - `<packagedElement xmi:type="uml:Class">`, `ownedAttribute`,
+     `ownedOperation`, `ownedParameter`.
+   - Asociaciones con `memberEnd`/`ownedEnd` + `lowerValue`/`upperValue`.
+   - `uml:Generalization`, `uml:Dependency`, `uml:InterfaceRealization`,
+     `uml:Realization` y `uml:AssociationClass`.
+   - En UML 2.x el extremo con `aggregation="composite"|"shared"` tipa la
+     PARTE, por lo que el "todo" (donde va el rombo) es el extremo opuesto.
+     En UML 1.3 (EA XMI 1.1) es al revés: el extremo con `aggregation` es el
+     "todo". DevForge almacena el "todo" como ORIGEN de la relación.
+
+La exportación se hace en formato DevForge (`formato="devforge"`, XMI 2.5)
+o en formato Enterprise Architect (`formato="ea"`, XMI 1.1 / UML 1.3).
 """
 
 from datetime import datetime
@@ -40,14 +54,14 @@ ET.register_namespace("uml", UML_NS)
 # Mapeo tipo_relacion (BD) → tag XMI/UML
 _TIPO_A_TAG = {
     "ASOCIACION": "Association",
-    "AGREGACION": "Aggregation",
-    "COMPOSICION": "Composition",
+    "AGREGACION": "Association",
+    "COMPOSICION": "Association",
     "DEPENDENCIA": "Dependency",
     "GENERALIZACION": "Generalization",
     "REALIZACION": "InterfaceRealization",
 }
 
-# Mapeo inverso (tag → tipo_relacion BD)
+# Mapeo inverso (tag → tipo_relacion BD) — formato DevForge
 _TAG_A_TIPO = {
     "Association": "ASOCIACION",
     "Aggregation": "AGREGACION",
@@ -56,43 +70,6 @@ _TAG_A_TIPO = {
     "Generalization": "GENERALIZACION",
     "InterfaceRealization": "REALIZACION",
 }
-
-# Normalización de tipos UML 1.3 (EA) → tipos canónicos usados por DevForge
-# Nota: los tipos Java primitivos (char, int, double) se mapean a sus
-# equivalentes en el vocabulario de DevForge (String, Integer, Float).
-#_TIPOS_EA_A_DEVFORE = {
-#    "char": "String",
-#    "varchar": "String",
-#    "string": "String",
-#    "String": "String",
-#    "int": "Integer",
-#    "integer": "Integer",
-#    "Integer": "Integer",
-#    "long": "Long",
-#    "Long": "Long",
-#    "float": "Float",
-#    "Float": "Float",
-#    "double": "Double",
-#    "Double": "Double",
-#    "decimal": "BigDecimal",
-#    "BigDecimal": "BigDecimal",
-#    "boolean": "Boolean",
-#    "Boolean": "Boolean",
-#    "bool": "Boolean",
-#    "date": "Date",
-#    "Date": "Date",
-#    "datetime": "DateTime",
-#    "DateTime": "DateTime",
-#    "time": "Time",
-#    "Time": "Time",
-#    "timestamp": "DateTime",
-#    "text": "Text",
-#    "Text": "Text",
-#    "blob": "Blob",
-#    "byte[]": "byte[]",
-#    "uuid": "UUID",
-#    "UUID": "UUID",
-#}
 
 # Tipos canónicos DevForge ↔ tipos EA
 _DEVFORE_A_EA = {
@@ -129,49 +106,20 @@ _TIPOS_EA_A_DEVFORE = {
     "blob": "byte[]", "byte[]": "byte[]",
 }
 
+
 # ======================================================================
-# DIAGRAMA → XMI (formato DevForge AI)
+# DIAGRAMA → XMI (punto de entrada)
 # ======================================================================
-def diagrama_a_xmiiii(diagrama: Any) -> str:
+def diagrama_a_xmi(diagrama: Any, formato: str = "devforge") -> str:
     """
-    Serializa un Diagrama ORM (con sus clases, atributos, operaciones,
-    parámetros e interfaces cargados) a un string XML en formato DevForge.
+    Serializa un Diagrama ORM a XMI.
+    - formato="devforge" (default): XMI 2.5 con namespaces UML 2.5.
+    - formato="ea": XMI 1.1 / UML 1.3 compatible con Enterprise Architect.
     """
-    root = ET.Element(
-        f"{{{XMI_NS}}}XMI",
-        attrib={
-            "version": "2.5.1",
-            "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        },
-    )
-    meta = ET.SubElement(
-        root,
-        f"{{{XMI_NS}}}Documentation",
-        attrib={
-            "exporter": "DevForge AI",
-            "diagrama_id": str(getattr(diagrama, "id", "")),
-            "diagrama_nombre": getattr(diagrama, "nombre", ""),
-            "version_uml": getattr(diagrama, "version_uml", "2.5.1"),
-            "numero_version": str(getattr(diagrama, "numero_version", 1)),
-        },
-    )
-    meta.text = f"Diagrama exportado por DevForge AI: {getattr(diagrama, 'nombre', '')}"
+    if formato.lower() == "ea":
+        return _diagrama_a_xmi_ea(diagrama)
+    return _diagrama_a_xmi_devforge(diagrama)
 
-    model = ET.SubElement(
-        root,
-        f"{{{UML_NS}}}Model",
-        attrib={f"{{{XMI_NS}}}id": f"model_{getattr(diagrama, 'id', 0)}"},
-    )
-
-    for clase in getattr(diagrama, "clases", []) or []:
-        _clase_a_xml(model, clase)
-    for interfaz in getattr(diagrama, "interfaces", []) or []:
-        _interfaz_a_xml(model, interfaz)
-    for relacion in getattr(diagrama, "relaciones", []) or []:
-        _relacion_a_xml(model, relacion)
-
-    _indent(root)
-    return ET.tostring(root, encoding="unicode", xml_declaration=False)
 
 def _diagrama_a_xmi_devforge(diagrama: Any) -> str:
     """
@@ -214,15 +162,6 @@ def _diagrama_a_xmi_devforge(diagrama: Any) -> str:
     _indent(root)
     return ET.tostring(root, encoding="unicode", xml_declaration=False)
 
-def diagrama_a_xmi(diagrama: Any, formato: str = "devforge") -> str:
-    """
-    Serializa un Diagrama ORM a XMI.
-    - formato="devforge" (default): XMI 2.5 con namespaces UML 2.5.
-    - formato="ea": XMI 1.1 / UML 1.3 compatible con Enterprise Architect.
-    """
-    if formato.lower() == "ea":
-        return _diagrama_a_xmi_ea(diagrama)
-    return _diagrama_a_xmi_devforge(diagrama)
 
 def _clase_a_xml(parent: ET.Element, clase: Any) -> None:
     atrs = {
@@ -370,8 +309,9 @@ def xmi_a_estructura(xml_str: str) -> dict[str, Any]:
     }
 
     Detecta automáticamente el formato:
-    - Enterprise Architect (UML 1.3 / XMI 1.1)
     - DevForge AI (UML 2.5 / XMI 2.5)
+    - XMI 2.1 / 2.5.1 con UML 2.x (Enterprise Architect "XMI 2.1"/"2.5.1")
+    - Enterprise Architect XMI 1.1 (UML 1.3)
 
     Lanza `BadRequestError` si el XML es inválido o no se reconoce.
     """
@@ -383,62 +323,74 @@ def xmi_a_estructura(xml_str: str) -> dict[str, Any]:
     except ET.ParseError as exc:
         raise BadRequestError(f"XML mal formado: {exc}") from exc
 
-    # Detectar formato
     formato = _detectar_formato(root)
 
     if formato == "enterprise_architect":
         return _parsear_enterprise_architect(root)
+    elif formato == "uml2":
+        return _parsear_uml2(root)
     elif formato == "devforge":
         return _parsear_devforge(root)
 
     raise BadRequestError(
         "Formato XMI no reconocido. Se esperaba XMI 1.1 (Enterprise "
-        "Architect) o XMI 2.5 (DevForge AI)."
+        "Architect), XMI 2.1/2.5.1 (UML 2.x) o XMI 2.5 (DevForge AI)."
     )
 
 
 def _detectar_formato(root: ET.Element) -> str:
     """
     Detecta el formato del XMI según la estructura de la raíz.
+    El orden importa: primero el formato propio, luego UML 2.x y por
+    último EA 1.1.
     """
+    # 1) DevForge AI: <Class> con atributos propios pos_x/pos_y
+    for c in root.iter():
+        if _localname(c.tag) == "Class" and "pos_x" in c.attrib:
+            return "devforge"
+
+    # 2) XMI 2.x (EA 2.1 / UML 2.5.1): elementos con xmi:type="uml:..."
+    for el in root.iter():
+        xmi_type = el.attrib.get("xmi:type")
+        if xmi_type is None:
+            for k, v in el.attrib.items():
+                if k.endswith("}type"):
+                    xmi_type = v
+                    break
+        if xmi_type and xmi_type.startswith("uml:"):
+            return "uml2"
+
     tag_root = _localname(root.tag)
 
-    # Enterprise Architect: raíz <XMI> con <XMI.content>
+    # 3) Enterprise Architect: raíz <XMI> con <XMI.content> o <UML:Model>
     if tag_root == "XMI":
-        # ¿Tiene un <XMI.content> dentro?
         for child in root:
             if _localname(child.tag) == "content":
                 return "enterprise_architect"
-        # Raíz <XMI> pero sin content → ver si hay UML:Model dentro
-        # (algunos XMI sin XMI.content)
         for child in root.iter():
             if _localname(child.tag) == "Model":
                 return "enterprise_architect"
 
-    # DevForge AI: raíz <xmi:XMI> con xmlns:xmi apuntando a omg.org/spec/XMI/...
-    if tag_root == "XMI" and "omg.org/spec/XMI" in str(root.tag):
-        return "devforge"
-
-    # Fallback: si tiene un <UML:Model> en algún lado, es EA-like
+    # 4) Fallback: si hay un <Model> en algún lado, es EA-like
     for child in root.iter():
         if _localname(child.tag) == "Model":
-            # Si tiene atributos DevForge específicos (pos_x, isAbstract en Class)
-            for c in child.iter():
-                if _localname(c.tag) == "Class" and "pos_x" in c.attrib:
-                    return "devforge"
             return "enterprise_architect"
 
     return "unknown"
 
 
 # ======================================================================
-# PARSER: Enterprise Architect (UML 1.3 / XMI 1.1)
+# PARSER: Enterprise Architect (XMI 1.1 / UML 1.3)
 # ======================================================================
 def _parsear_enterprise_architect(root: ET.Element) -> dict[str, Any]:
     """
-    Parser específico para XMI de Enterprise Architect.
+    Parser para XMI 1.1 / UML 1.3 de Enterprise Architect.
+
+    Soporta clases, interfaces, asociaciones (con multiplicidades, roles,
+    nombre y agregación/composición), generalizaciones, dependencias,
+    realizaciones y clases de asociación (tabla intermedia M:N).
     """
-    # Paso 1: recolectar todos los DataType (para resolver xmi.idref)
+    # Paso 1: DataType (para resolver xmi.idref de tipos)
     tipos_por_id: dict[str, str] = {}
     for el in root.iter():
         if _localname(el.tag) == "DataType":
@@ -447,21 +399,10 @@ def _parsear_enterprise_architect(root: ET.Element) -> dict[str, Any]:
             if xmi_id and nombre:
                 tipos_por_id[xmi_id] = nombre
 
-    # Paso 2: recolectar posiciones desde <UML:Diagram>
-    posiciones: dict[str, tuple[float, float]] = {}
-    for el in root.iter():
-        if _localname(el.tag) != "DiagramElement":
-            continue
-        subject = el.attrib.get("subject")
-        geometry = el.attrib.get("geometry", "")
-        if not subject or not geometry:
-            continue
-        # geometry: "Left=248;Top=166;Right=338;Bottom=236;"
-        partes = _parsear_geometry(geometry)
-        if "left" in partes and "top" in partes:
-            posiciones[subject] = (partes["left"], partes["top"])
+    # Paso 2: posiciones desde <UML:DiagramElement geometry="...">
+    posiciones = _colectar_posiciones(root)
 
-    # Paso 3: recolectar clases e interfaces
+    # Paso 3: clases e interfaces
     clases: list[dict[str, Any]] = []
     interfaces: list[dict[str, Any]] = []
     id_a_nombre: dict[str, str] = {}   # xmi.id → nombre
@@ -492,71 +433,43 @@ def _parsear_enterprise_architect(root: ET.Element) -> dict[str, Any]:
             interfaz = _parsear_interfaz_ea(el, pos)
             interfaces.append(interfaz)
 
-    # Paso 4: recolectar relaciones (Association, Generalization, etc.)
-    #relaciones: list[dict[str, Any]] = []
-    #for el in root.iter():
-    #    tag = _localname(el.tag)
-    #    if tag == "Association":
-    #        rel = _parsear_association_ea(el, id_a_nombre)
-    #        if rel is not None:
-    #            relaciones.append(rel)
-    #    elif tag == "Generalization":
-    #        # <UML:Generalization child="EAID_..." parent="EAID_..."/>
-    #        # child hereda de parent → origen (hijo) → destino (padre)
-    #        rel = _parsear_generalization_ea(el, id_a_nombre)
-    #        if rel is not None:
-    #            relaciones.append(rel)
-#
-
-    # Paso 4: recolectar relaciones (Association, Generalization, etc.)
-    # Primero identificamos las Association Classes de EA: son clases cuyo
-    # xmi.id aparece referenciado por el tag "associationclass" de alguna
-    # Association. Estas clases NO se tratan como tablas sueltas: la
-    # relación M:N se reemplaza por dos relaciones 1:N intermediadas por
-    # la clase intermedia.
-    association_class_ids: set[str] = set()
-    associations_por_id: dict[str, ET.Element] = {}
-
-    # Primera pasada: juntar los tags "associationclass" y los Associations
-    for el in root.iter():
-        tag = _localname(el.tag)
-        if tag == "Association":
-            xmi_id = el.attrib.get("xmi.id")
-            if xmi_id:
-                associations_por_id[xmi_id] = el
-            # Buscar el tag "associationclass"
-            for child in el:
-                if _localname(child.tag) == "ModelElement.taggedValue":
-                    for tv in child:
-                        if _localname(tv.tag) != "TaggedValue":
-                            continue
-                        if tv.attrib.get("tag") == "associationclass":
-                            ac_id = tv.attrib.get("value")
-                            if ac_id:
-                                association_class_ids.add(ac_id)
-
-    # Segunda pasada: procesar relaciones
+    # Paso 4: relaciones
     relaciones: list[dict[str, Any]] = []
 
     for el in root.iter():
         tag = _localname(el.tag)
         if tag == "Association":
-            # ¿Es una Association con AssociationClass?
+            # ¿Asociación con clase intermedia (Association Class)?
+            # En EA el vínculo puede venir desde la Association
+            # (taggedValue associationclass = id de la clase) o desde la
+            # Class (taggedValue associationclass = id de la asociación).
             ac_id = _extraer_association_class_id(el)
             if ac_id and ac_id in id_a_nombre:
-                # Es una asociación con clase intermedia → generar DOS
-                # relaciones: origen → intermedia, intermedia → destino.
                 rels = _parsear_association_con_clase_ea(
                     el, id_a_nombre, ac_id
                 )
                 relaciones.extend(rels)
             else:
-                # Asociación normal
                 rel = _parsear_association_ea(el, id_a_nombre)
                 if rel is not None:
                     relaciones.append(rel)
         elif tag == "Generalization":
             rel = _parsear_generalization_ea(el, id_a_nombre)
+            if rel is not None:
+                relaciones.append(rel)
+        elif tag == "Dependency":
+            rel = _parsear_dependency_ea(el, id_a_nombre, "DEPENDENCIA")
+            if rel is not None:
+                relaciones.append(rel)
+        elif tag == "Abstraction":
+            # En EA, las realizaciones se exportan como <UML:Abstraction>
+            # con taggedValue ea_type="Realization" o estereotipo "realize".
+            tipo = _tipo_de_abstraccion_ea(el)
+            rel = _parsear_dependency_ea(el, id_a_nombre, tipo)
+            if rel is not None:
+                relaciones.append(rel)
+        elif tag == "InterfaceRealization":
+            rel = _parsear_dependency_ea(el, id_a_nombre, "REALIZACION")
             if rel is not None:
                 relaciones.append(rel)
 
@@ -571,17 +484,49 @@ def _parsear_enterprise_architect(root: ET.Element) -> dict[str, Any]:
         "relaciones": relaciones,
     }
 
-def _extraer_association_class_id(el: ET.Element) -> Optional[str]:
-    """Devuelve el xmi.id de la AssociationClass referenciada, si la hay."""
+
+def _colectar_posiciones(root: ET.Element) -> dict[str, tuple[float, float]]:
+    """
+    Recolecta posiciones de cualquier elemento con atributos
+    `subject` + `geometry="Left=..;Top=..;Right=..;Bottom=.."`.
+    Funciona tanto con <UML:DiagramElement> (EA 1.1) como con las
+    extensiones de diagrama de EA 2.1.
+    """
+    posiciones: dict[str, tuple[float, float]] = {}
+    for el in root.iter():
+        subject = el.attrib.get("subject")
+        geometry = el.attrib.get("geometry", "")
+        if not subject or "Left=" not in geometry:
+            continue
+        partes = _parsear_geometry(geometry)
+        if "left" in partes and "top" in partes:
+            posiciones.setdefault(subject, (partes["left"], partes["top"]))
+    return posiciones
+
+
+def _tagged_value(el: ET.Element, tag: str) -> Optional[str]:
+    """Busca <UML:TaggedValue tag="..."> en los hijos directos de `el`."""
     for child in el:
         if _localname(child.tag) != "ModelElement.taggedValue":
             continue
         for tv in child:
             if _localname(tv.tag) != "TaggedValue":
                 continue
-            if tv.attrib.get("tag") == "associationclass":
+            if tv.attrib.get("tag") == tag:
                 return tv.attrib.get("value") or None
     return None
+
+
+def _extraer_association_class_id(assoc: ET.Element) -> Optional[str]:
+    """
+    Devuelve el xmi.id de la clase de asociación vinculada, si la hay.
+
+    En EA el vínculo puede estar:
+    a) En la Association: taggedValue "associationclass" = id de la clase.
+    b) En la Class: taggedValue "associationclass" = id de la Association
+       (en ese caso NO corresponde a este método, se resuelve aparte).
+    """
+    return _tagged_value(assoc, "associationclass")
 
 
 def _parsear_association_con_clase_ea(
@@ -590,14 +535,16 @@ def _parsear_association_con_clase_ea(
     association_class_id: str,
 ) -> list[dict[str, Any]]:
     """
-    Convierte una Association con AssociationClass de EA en DOS relaciones
-    en el formato neutral de DevForge:
+    Convierte una Association con clase intermedia de EA (relación M:N
+    con Association Class, ej. Alumno — Inscripcion — Curso) en DOS
+    relaciones del formato neutral de DevForge:
 
-      - Origen (alumno) → AssociationClass (inscripcion)
-      - AssociationClass (inscripcion) → Destino (curso)
+      - origen (Alumno) → intermedia (Inscripcion)
+      - intermedia (Inscripcion) → destino (Curso)
 
-    Esto refleja la conversión UML → relacional: la clase intermedia
-    materializa la relación M:N.
+    La clase intermedia ya se importa como clase normal (con sus
+    atributos/operaciones), de modo que el resultado en el lienzo es el
+    equivalente relacional de la relación M:N, igual que en EA.
     """
     ends: list[ET.Element] = []
     for child in el:
@@ -620,10 +567,14 @@ def _parsear_association_con_clase_ea(
     if not (origen_nombre and destino_nombre and intermedia_nombre):
         return []
 
-    mult_origen = _validar_multiplicidad_segura(ends[0].attrib.get("multiplicity"))
-    mult_destino = _validar_multiplicidad_segura(ends[1].attrib.get("multiplicity"))
+    mult_origen = _validar_multiplicidad_segura(
+        ends[0].attrib.get("multiplicity")
+    )
+    mult_destino = _validar_multiplicidad_segura(
+        ends[1].attrib.get("multiplicity")
+    )
 
-    # Relación 1: origen → intermedia
+    # Relación 1: participante 1 → intermedia
     rel1 = {
         "origen": origen_nombre,
         "destino": intermedia_nombre,
@@ -635,7 +586,7 @@ def _parsear_association_con_clase_ea(
         "rol_destino": None,
     }
 
-    # Relación 2: intermedia → destino
+    # Relación 2: intermedia → participante 2
     rel2 = {
         "origen": intermedia_nombre,
         "destino": destino_nombre,
@@ -648,6 +599,7 @@ def _parsear_association_con_clase_ea(
     }
 
     return [rel1, rel2]
+
 
 def _parsear_clase_ea(
     el: ET.Element,
@@ -673,10 +625,20 @@ def _parsear_clase_ea(
 
     pos_x, pos_y = posicion
 
+    # Estereotipo: <UML:ModelElement.stereotype><UML:Stereotype name="..."/>
+    estereotipo = None
+    for child in el:
+        if _localname(child.tag) == "ModelElement.stereotype":
+            for st in child:
+                if _localname(st.tag) == "Stereotype":
+                    estereotipo = st.attrib.get("name") or None
+    if not estereotipo:
+        estereotipo = _tagged_value(el, "stereotype")
+
     return {
         "nombre": el.attrib.get("name", "").strip(),
         "es_abstracta": el.attrib.get("isAbstract", "false").lower() == "true",
-        "estereotipo": None,
+        "estereotipo": estereotipo,
         "pos_x": pos_x,
         "pos_y": pos_y,
         "atributos": atributos,
@@ -695,17 +657,7 @@ def _parsear_attribute_ea(
     visibility_ea = el.attrib.get("visibility", "private")
 
     # Tipo: primero buscamos en <UML:TaggedValue tag="type">
-    tipo = None
-    for child in el:
-        if _localname(child.tag) == "ModelElement.taggedValue":
-            for tv in child:
-                if _localname(tv.tag) != "TaggedValue":
-                    continue
-                if tv.attrib.get("tag") == "type":
-                    tipo = tv.attrib.get("value", "").strip()
-                    break
-        if tipo:
-            break
+    tipo = _tagged_value(el, "type")
 
     # Fallback: resolver por xmi.idref apuntando a un DataType
     if not tipo:
@@ -726,23 +678,28 @@ def _parsear_attribute_ea(
 
     # Orden: extraer del taggedValue "position" si existe
     orden = 0
+    pos_raw = _tagged_value(el, "position")
+    if pos_raw:
+        try:
+            orden = int(pos_raw)
+        except (TypeError, ValueError):
+            pass
+
+    # Valor inicial/por defecto (opcional)
+    valor_defecto = None
     for child in el:
-        if _localname(child.tag) == "ModelElement.taggedValue":
-            for tv in child:
-                if _localname(tv.tag) != "TaggedValue":
-                    continue
-                if tv.attrib.get("tag") == "position":
-                    try:
-                        orden = int(tv.attrib.get("value", "0"))
-                    except (TypeError, ValueError):
-                        pass
+        if _localname(child.tag) == "StructuralFeature.initialValue":
+            for exp in child:
+                body = exp.attrib.get("body")
+                if body:
+                    valor_defecto = body
 
     return {
         "nombre": nombre,
         "tipo_dato": tipo,
         "visibilidad": _vis_desde_ea(visibility_ea),
-        "es_estatico": False,
-        "valor_defecto": None,
+        "es_estatico": el.attrib.get("ownerScope", "instance") == "classifier",
+        "valor_defecto": valor_defecto,
         "orden": orden,
     }
 
@@ -780,15 +737,28 @@ def _parsear_operation_ea(
             if _localname(p.tag) != "Parameter":
                 continue
             p_nombre = p.attrib.get("name", "").strip()
-            p_tipo = "String"
+            p_kind = p.attrib.get("kind", "in")
+            p_tipo = None
             for sub in p:
                 if _localname(sub.tag) == "ModelElement.taggedValue":
                     for tv in sub:
                         if _localname(tv.tag) == "TaggedValue" and tv.attrib.get("tag") == "type":
                             p_tipo = tv.attrib.get("value", "String") or "String"
-            p_tipo = _TIPOS_EA_A_DEVFORE.get(p_tipo, p_tipo)
+            if not p_tipo:
+                for sub in p:
+                    if _localname(sub.tag) == "Parameter.type":
+                        for ref in sub:
+                            idref = ref.attrib.get("xmi.idref")
+                            if idref and idref in tipos_por_id:
+                                p_tipo = tipos_por_id[idref]
+            if p_kind == "return":
+                tipo_retorno = _TIPOS_EA_A_DEVFORE.get(
+                    p_tipo or "void", p_tipo or "void"
+                )
+                continue
+            p_tipo = _TIPOS_EA_A_DEVFORE.get(p_tipo or "String", p_tipo or "String")
             parametros.append({
-                "nombre": p_nombre,
+                "nombre": p_nombre or f"param{len(parametros) + 1}",
                 "tipo_dato": p_tipo,
                 "orden": len(parametros),
             })
@@ -797,7 +767,7 @@ def _parsear_operation_ea(
         "nombre": nombre,
         "tipo_retorno": tipo_retorno,
         "visibilidad": _vis_desde_ea(visibility_ea),
-        "es_estatico": False,
+        "es_estatico": el.attrib.get("ownerScope", "instance") == "classifier",
         "orden": 0,
         "parametros": parametros,
     }
@@ -833,12 +803,20 @@ def _parsear_association_ea(
     Convierte un <UML:Association> de EA en el formato neutral.
 
     Estructura de EA:
-      <UML:Association>
+      <UML:Association name="...">
         <UML:Association.connection>
-          <UML:AssociationEnd type="EAID_origen" multiplicity="1..*"/>
-          <UML:AssociationEnd type="EAID_destino" multiplicity="1..*"/>
+          <UML:AssociationEnd type="EAID_origen" multiplicity="1..*"
+                              aggregation="none" name="rolOrigen"/>
+          <UML:AssociationEnd type="EAID_destino" .../>
         </UML:Association.connection>
       </UML:Association>
+
+    Convención de dirección (importante):
+    - En UML 1.3 el extremo con `aggregation != none` es el extremo del
+      TODO (donde se dibuja el rombo).
+    - En DevForge, el TODO se guarda como ORIGEN de la relación.
+    Por eso, si el rombo está en el segundo extremo, se intercambian
+    origen/destino para que el rombo quede del lado correcto en el lienzo.
     """
     ends: list[ET.Element] = []
     for child in el:
@@ -851,40 +829,45 @@ def _parsear_association_ea(
     if len(ends) < 2:
         return None
 
-    origen_id = ends[0].attrib.get("type")
-    destino_id = ends[1].attrib.get("type")
+    id_end0 = ends[0].attrib.get("type") or ""
+    id_end1 = ends[1].attrib.get("type") or ""
 
-    origen_nombre = id_a_nombre.get(origen_id or "")
-    destino_nombre = id_a_nombre.get(destino_id or "")
+    nombre_end0 = id_a_nombre.get(id_end0)
+    nombre_end1 = id_a_nombre.get(id_end1)
 
-    if not origen_nombre or not destino_nombre:
+    if not nombre_end0 or not nombre_end1:
         return None
 
-    mult_origen = _validar_multiplicidad_segura(ends[0].attrib.get("multiplicity"))
-    mult_destino = _validar_multiplicidad_segura(ends[1].attrib.get("multiplicity"))
+    agg0 = (ends[0].attrib.get("aggregation") or "none").lower()
+    agg1 = (ends[1].attrib.get("aggregation") or "none").lower()
 
-    # Buscar nombre de la asociación en taggedValue
-    nombre_asociacion = None
-    for child in el:
-        if _localname(child.tag) == "ModelElement.taggedValue":
-            for tv in child:
-                if _localname(tv.tag) != "TaggedValue":
-                    continue
-                if tv.attrib.get("tag") == "name":
-                    nombre_asociacion = tv.attrib.get("value") or None
+    mult0 = _validar_multiplicidad_segura(ends[0].attrib.get("multiplicity"))
+    mult1 = _validar_multiplicidad_segura(ends[1].attrib.get("multiplicity"))
 
-    # Detectar tipo de relación específico
-    # En EA las aggregations y compositions vienen con un taggedValue
-    # "ea_type" o atributos aggregation en los AssociationEnd.
+    # Roles (nombre del extremo en EA)
+    rol0 = (ends[0].attrib.get("name") or "").strip() or None
+    rol1 = (ends[1].attrib.get("name") or "").strip() or None
+
+    # Tipo por agregación
     tipo = "ASOCIACION"
-    for end in ends:
-        agg = end.attrib.get("aggregation", "none").lower()
-        if agg == "composite":
-            tipo = "COMPOSICION"
-            break
-        elif agg == "aggregate":
-            tipo = "AGREGACION"
-            break
+    origen_nombre, destino_nombre = nombre_end0, nombre_end1
+    mult_origen, mult_destino = mult0, mult1
+    rol_origen, rol_destino = rol0, rol1
+
+    if agg0 in ("composite", "aggregate"):
+        # end0 es el TODO → origen = end0 (ya está en orden)
+        tipo = "COMPOSICION" if agg0 == "composite" else "AGREGACION"
+    elif agg1 in ("composite", "aggregate"):
+        # end1 es el TODO → intercambiar para que el rombo quede en origen
+        tipo = "COMPOSICION" if agg1 == "composite" else "AGREGACION"
+        origen_nombre, destino_nombre = nombre_end1, nombre_end0
+        mult_origen, mult_destino = mult1, mult0
+        rol_origen, rol_destino = rol1, rol0
+
+    # Nombre de la asociación: atributo name o taggedValue "name"
+    nombre_asociacion = (el.attrib.get("name") or "").strip() or None
+    if not nombre_asociacion:
+        nombre_asociacion = _tagged_value(el, "name")
 
     return {
         "origen": origen_nombre,
@@ -893,8 +876,8 @@ def _parsear_association_ea(
         "multiplicidad_origen": mult_origen,
         "multiplicidad_destino": mult_destino,
         "nombre_asociacion": nombre_asociacion,
-        "rol_origen": None,
-        "rol_destino": None,
+        "rol_origen": rol_origen,
+        "rol_destino": rol_destino,
     }
 
 
@@ -930,6 +913,73 @@ def _parsear_generalization_ea(
     }
 
 
+def _parsear_dependency_ea(
+    el: ET.Element,
+    id_a_nombre: dict[str, str],
+    tipo: str,
+) -> Optional[dict[str, Any]]:
+    """
+    Convierte <UML:Dependency> / <UML:Abstraction> /
+    <UML:InterfaceRealization> de EA.
+
+    Estructura: client="EAID_dependiente" supplier="EAID_proveedor".
+    DevForge: origen=client, destino=supplier.
+    """
+    client_id = el.attrib.get("client") or ""
+    supplier_id = el.attrib.get("supplier") or ""
+
+    # Puede haber varios clientes/proveedores separados por espacio:
+    # tomamos el primero resolvable de cada lado.
+    origen_nombre = None
+    for cid in client_id.split():
+        nombre = id_a_nombre.get(cid)
+        if nombre:
+            origen_nombre = nombre
+            break
+    destino_nombre = None
+    for sid in supplier_id.split():
+        nombre = id_a_nombre.get(sid)
+        if nombre:
+            destino_nombre = nombre
+            break
+
+    if not origen_nombre or not destino_nombre:
+        return None
+
+    return {
+        "origen": origen_nombre,
+        "destino": destino_nombre,
+        "tipo": tipo,
+        "multiplicidad_origen": None,
+        "multiplicidad_destino": None,
+        "nombre_asociacion": None,
+        "rol_origen": None,
+        "rol_destino": None,
+    }
+
+
+def _tipo_de_abstraccion_ea(el: ET.Element) -> str:
+    """
+    Distingue si un <UML:Abstraction> de EA es una realización
+    (ea_type="Realization" o estereotipo "realize") u otra abstracción
+    (se trata como dependencia).
+    """
+    ea_tipo = (_tagged_value(el, "ea_type") or "").lower()
+    if "realiz" in ea_tipo:
+        return "REALIZACION"
+
+    for child in el:
+        if _localname(child.tag) == "ModelElement.stereotype":
+            for st in child:
+                name = (st.attrib.get("name") or "").lower()
+                if "realiz" in name:
+                    return "REALIZACION"
+    tv = (_tagged_value(el, "stereotype") or "").lower()
+    if "realiz" in tv:
+        return "REALIZACION"
+    return "DEPENDENCIA"
+
+
 def _vis_desde_ea(vis: str) -> str:
     """EA usa: public, private, protected, package."""
     return _vis_desde_xmi(vis)
@@ -954,6 +1004,11 @@ def _parsear_geometry(geometry: str) -> dict[str, float]:
 
 def _validar_multiplicidad_segura(valor: Optional[str]) -> Optional[str]:
     """Intenta validar; si falla, devuelve el string tal cual."""
+    if valor is None:
+        return None
+    valor = valor.strip()
+    if not valor:
+        return None
     try:
         return validar_multiplicidad(valor)
     except Exception:
@@ -961,12 +1016,580 @@ def _validar_multiplicidad_segura(valor: Optional[str]) -> Optional[str]:
 
 
 # ======================================================================
-# PARSER: DevForge AI (UML 2.5 / XMI 2.5) — el original
+# PARSER: XMI 2.1 / 2.5.1 con UML 2.x (Enterprise Architect "XMI 2.1")
+# ======================================================================
+def _parsear_uml2(root: ET.Element) -> dict[str, Any]:
+    """
+    Parser para XMI 2.1 / 2.5.1 (UML 2.x): la opción "XMI 2.1" de
+    Enterprise Architect 15 y modelos UML 2 de otras herramientas.
+
+    Estructura típica:
+      <xmi:XMI xmi:version="2.1" xmlns:uml="http://schema.omg.org/spec/UML/2.0">
+        <uml:Model xmi:id="...">
+          <packagedElement xmi:type="uml:Class" xmi:id="..." name="Alumno">
+            <ownedAttribute xmi:id="..." name="legajo" visibility="private">
+              <type xmi:idref="EAID_int"/>  (o atributo type="Integer")
+              <lowerValue xmi:type="uml:LiteralInteger" value="1"/>
+              <upperValue xmi:type="uml:LiteralUnlimitedNatural" value="*"/>
+            </ownedAttribute>
+            <ownedOperation .../>
+          </packagedElement>
+          <packagedElement xmi:type="uml:Association" xmi:id="..." memberEnd="e1 e2">
+            <ownedEnd xmi:id="e1" type="..." aggregation="composite"/>
+          </packagedElement>
+          <packagedElement xmi:type="uml:Generalization" general=".." specific=".."/>
+          <packagedElement xmi:type="uml:Dependency" client=".." supplier=".."/>
+        </uml:Model>
+      </xmi:XMI>
+    """
+    # Mapa global xmi:id → elemento (para resolver referencias)
+    por_id: dict[str, ET.Element] = {}
+    for el in root.iter():
+        xid = _get_xmi_id(el)
+        if xid:
+            por_id[xid] = el
+
+    # Nombres por id (clases e interfaces)
+    id_a_nombre: dict[str, str] = {}
+    for el in root.iter():
+        xmi_type = _get_xmi_type(el)
+        if xmi_type in ("uml:Class", "uml:Interface", "uml:AssociationClass"):
+            nombre = (el.attrib.get("name") or "").strip()
+            xid = _get_xmi_id(el)
+            if nombre and xid:
+                id_a_nombre[xid] = nombre
+
+    # Posiciones (si el archivo incluye información de diagrama)
+    posiciones = _colectar_posiciones(root)
+
+    clases: list[dict[str, Any]] = []
+    interfaces: list[dict[str, Any]] = []
+    relaciones: list[dict[str, Any]] = []
+    # xmi:id de clases de asociación ya convertidas
+    ids_association_class: set[str] = set()
+
+    # ------------------------------------------------------------------
+    # 1) Clases e interfaces
+    # ------------------------------------------------------------------
+    for el in root.iter():
+        xmi_type = _get_xmi_type(el)
+        xid = _get_xmi_id(el) or ""
+        pos = posiciones.get(xid, (0.0, 0.0))
+
+        if xmi_type == "uml:Class":
+            clases.append(_parsear_clase_uml2(el, por_id, pos))
+        elif xmi_type == "uml:Interface":
+            interfaces.append(_parsear_interfaz_uml2(el, por_id, pos))
+        elif xmi_type == "uml:AssociationClass":
+            # Asociación con clase: importa como clase normal + dos relaciones
+            ids_association_class.add(xid)
+            clases.append(_parsear_clase_uml2(el, por_id, pos))
+            rels = _parsear_asociacion_uml2(el, por_id, id_a_nombre,
+                                            es_association_class=True)
+            relaciones.extend(rels)
+
+    # ------------------------------------------------------------------
+    # 2) Relaciones
+    # ------------------------------------------------------------------
+    for el in root.iter():
+        xmi_type = _get_xmi_type(el)
+        xid = _get_xmi_id(el) or ""
+
+        if xmi_type == "uml:Association":
+            # Asociación con la misma id que una clase = Association Class
+            # (quirk de algunos exportadores, incluido EA)
+            if xid and xid in ids_association_class:
+                continue
+            rels = _parsear_asociacion_uml2(el, por_id, id_a_nombre)
+            relaciones.extend(rels)
+        elif xmi_type == "uml:Generalization":
+            rel = _parsear_generalizacion_uml2(el, id_a_nombre)
+            if rel is not None:
+                relaciones.append(rel)
+        elif xmi_type in ("uml:Dependency",):
+            rel = _parsear_dependencia_uml2(el, id_a_nombre, "DEPENDENCIA")
+            if rel is not None:
+                relaciones.append(rel)
+        elif xmi_type in ("uml:InterfaceRealization", "uml:Realization"):
+            rel = _parsear_dependencia_uml2(el, id_a_nombre, "REALIZACION")
+            if rel is not None:
+                relaciones.append(rel)
+
+    if not clases and not interfaces:
+        raise BadRequestError(
+            "El XMI UML 2.x no contiene clases ni interfaces reconocibles."
+        )
+
+    return {
+        "clases": clases,
+        "interfaces": interfaces,
+        "relaciones": relaciones,
+    }
+
+
+def _get_xmi_type(el: ET.Element) -> Optional[str]:
+    """Devuelve el atributo xmi:type (en cualquier namespace)."""
+    t = el.attrib.get("xmi:type")
+    if t:
+        return t
+    for k, v in el.attrib.items():
+        if k.endswith("}type"):
+            return v
+    return None
+
+
+def _parsear_clase_uml2(
+    el: ET.Element,
+    por_id: dict[str, ET.Element],
+    posicion: tuple[float, float],
+) -> dict[str, Any]:
+    """Convierte <packagedElement xmi:type="uml:Class"> en formato neutral."""
+    atributos: list[dict[str, Any]] = []
+    operaciones: list[dict[str, Any]] = []
+
+    for hijo in el:
+        tag = _localname(hijo.tag)
+        xmi_type = _get_xmi_type(hijo)
+
+        # ownedAttribute: atributo real SOLO si no es extremo de asociación
+        # (los extremos traen el atributo association="...")
+        if tag in ("ownedAttribute", "attribute") and xmi_type in (
+            None, "uml:Property",
+        ):
+            if hijo.attrib.get("association"):
+                continue  # extremo de asociación, no atributo
+            atributos.append(_parsear_propiedad_uml2(hijo, por_id, len(atributos)))
+        elif tag in ("ownedOperation", "operation"):
+            operaciones.append(
+                _parsear_operacion_uml2(hijo, por_id, len(operaciones))
+            )
+
+    estereotipo = None
+    for hijo in el:
+        if _localname(hijo.tag).endswith("stereotype") or _get_xmi_type(
+            hijo
+        ) == "uml:Stereotype":
+            estereotipo = hijo.attrib.get("name") or estereotipo
+
+    return {
+        "nombre": (el.attrib.get("name") or "").strip(),
+        "es_abstracta": el.attrib.get("isAbstract", "false").lower() == "true",
+        "estereotipo": estereotipo,
+        "pos_x": posicion[0],
+        "pos_y": posicion[1],
+        "atributos": atributos,
+        "operaciones": operaciones,
+    }
+
+
+def _parsear_propiedad_uml2(
+    el: ET.Element, por_id: dict[str, ET.Element], orden: int
+) -> dict[str, Any]:
+    """Convierte <ownedAttribute> (uml:Property) en formato neutral."""
+    nombre = (el.attrib.get("name") or "").strip()
+    visibilidad = _vis_desde_xmi(el.attrib.get("visibility", "private"))
+    tipo = _resolver_tipo_uml2(el, por_id)
+    estatico = el.attrib.get("isStatic", "false").lower() == "true"
+
+    # Valor por defecto: <defaultValue xmi:type="uml:LiteralString" value=".."/>
+    valor_defecto = None
+    for hijo in el:
+        if _localname(hijo.tag) in ("defaultValue", "default"):
+            valor_defecto = hijo.attrib.get("value") or None
+
+    return {
+        "nombre": nombre or f"atributo{orden + 1}",
+        "tipo_dato": tipo,
+        "visibilidad": visibilidad,
+        "es_estatico": estatico,
+        "valor_defecto": valor_defecto,
+        "orden": orden,
+    }
+
+
+def _parsear_operacion_uml2(
+    el: ET.Element, por_id: dict[str, ET.Element], orden: int
+) -> dict[str, Any]:
+    """Convierte <ownedOperation> (uml:Operation) en formato neutral."""
+    nombre = (el.attrib.get("name") or "").strip()
+    visibilidad = _vis_desde_xmi(el.attrib.get("visibility", "public"))
+    estatico = el.attrib.get("isStatic", "false").lower() == "true"
+
+    tipo_retorno = "void"
+    parametros: list[dict[str, Any]] = []
+
+    for hijo in el:
+        if _localname(hijo.tag) in ("ownedParameter", "ownedParameterSet"):
+            p_nombre = (hijo.attrib.get("name") or "").strip()
+            p_tipo = _resolver_tipo_uml2(hijo, por_id)
+            p_dir = (hijo.attrib.get("direction") or "in").lower()
+            if p_dir == "return":
+                tipo_retorno = p_tipo
+                continue
+            parametros.append({
+                "nombre": p_nombre or f"param{len(parametros) + 1}",
+                "tipo_dato": p_tipo,
+                "orden": len(parametros),
+            })
+
+    return {
+        "nombre": nombre or f"operacion{orden + 1}",
+        "tipo_retorno": tipo_retorno,
+        "visibilidad": visibilidad,
+        "es_estatico": estatico,
+        "orden": orden,
+        "parametros": parametros,
+    }
+
+
+def _parsear_interfaz_uml2(
+    el: ET.Element,
+    por_id: dict[str, ET.Element],
+    posicion: tuple[float, float],
+) -> dict[str, Any]:
+    """Convierte <packagedElement xmi:type="uml:Interface"> en neutral."""
+    operaciones: list[dict[str, Any]] = []
+    for hijo in el:
+        if _localname(hijo.tag) in ("ownedOperation", "operation"):
+            operaciones.append({
+                "nombre": (hijo.attrib.get("name") or "").strip(),
+                "tipo_retorno": _resolver_tipo_uml2_para_retorno(hijo, por_id),
+            })
+    return {
+        "nombre": (el.attrib.get("name") or "").strip(),
+        "pos_x": posicion[0],
+        "pos_y": posicion[1],
+        "operaciones": operaciones,
+    }
+
+
+def _resolver_tipo_uml2(el: ET.Element, por_id: dict[str, ET.Element]) -> str:
+    """
+    Resuelve el tipo de una propiedad/parámetro UML 2:
+    - atributo type="Integer"
+    - hijo <type xmi:idref="EAID_int"/> → nombre del DataType/Class
+    - hijo <type href="...PrimitiveTypes.xmi#String"/> → fragmento
+    """
+    tipo = el.attrib.get("type")
+    if tipo:
+        return _normalizar_tipo_uml2(tipo)
+
+    for hijo in el:
+        if _localname(hijo.tag) == "type":
+            idref = None
+            href = None
+            for k, v in hijo.attrib.items():
+                if k == "xmi:idref" or k.endswith("}idref"):
+                    idref = v
+                elif k == "href":
+                    href = v
+            if href:
+                return _normalizar_tipo_uml2(href.split("#")[-1])
+            if idref:
+                ref = por_id.get(idref)
+                if ref is not None:
+                    return _normalizar_tipo_uml2(
+                        ref.attrib.get("name") or "String"
+                    )
+    return "String"
+
+
+def _resolver_tipo_uml2_para_retorno(
+    el: ET.Element, por_id: dict[str, ET.Element]
+) -> str:
+    """Igual que _resolver_tipo_uml2 pero para operaciones de interfaz."""
+    for hijo in el:
+        if _localname(hijo.tag) == "ownedParameter":
+            if (hijo.attrib.get("direction") or "in").lower() == "return":
+                return _resolver_tipo_uml2(hijo, por_id)
+    return "void"
+
+
+def _normalizar_tipo_uml2(tipo: str) -> str:
+    """Normaliza tipos UML 2 (String, Integer, UnlimitedNatural...) y EA."""
+    base = tipo.strip()
+    # href de primitivas: "...PrimitiveTypes.xmi#String" ya se recortó antes
+    mapping = {
+        "String": "String", "char": "String", "varchar": "String",
+        "Boolean": "Boolean", "boolean": "Boolean",
+        "Integer": "Integer", "int": "Integer", "UnlimitedNatural": "Integer",
+        "Long": "Long", "long": "Long",
+        "Real": "Double", "double": "Double", "float": "Float",
+        "Float": "Float", "Number": "Double",
+        "Date": "Date", "DateTime": "DateTime", "datetime": "DateTime",
+        "void": "void",
+    }
+    return mapping.get(base, base or "String")
+
+
+def _multiplicidad_uml2(el: ET.Element) -> Optional[str]:
+    """
+    Extrae la multiplicidad de un extremo UML 2:
+    - atributo multiplicity (algunos exportadores)
+    - hijos <lowerValue value=".."/> y <upperValue value=".."/>
+    """
+    mult_attr = el.attrib.get("multiplicity")
+    if mult_attr:
+        return _validar_multiplicidad_segura(mult_attr)
+
+    lower: Optional[str] = None
+    upper: Optional[str] = None
+    for hijo in el:
+        tag = _localname(hijo.tag)
+        if tag == "lowerValue":
+            lower = hijo.attrib.get("value", "1")
+        elif tag == "upperValue":
+            upper = hijo.attrib.get("value", "1")
+
+    if lower is None and upper is None:
+        return None
+
+    lower = (lower or "1").strip() or "1"
+    upper = (upper or "1").strip() or "1"
+
+    if upper == "*":
+        return "*" if lower in ("0", "") else f"{lower}..*"
+    if lower == upper:
+        return lower
+    return f"{lower}..{upper}"
+
+
+def _fines_asociacion_uml2(
+    el: ET.Element, por_id: dict[str, ET.Element]
+) -> list[ET.Element]:
+    """
+    Devuelve los extremos (uml:Property) de una asociación UML 2,
+    resolviendo memberEnd (idrefs) y/o ownedEnd.
+    """
+    ends: list[ET.Element] = []
+
+    for hijo in el:
+        if _localname(hijo.tag) == "ownedEnd":
+            ends.append(hijo)
+
+    if ends:
+        return ends
+
+    member_end = el.attrib.get("memberEnd", "")
+    for ref in member_end.split():
+        fin = por_id.get(ref)
+        if fin is not None:
+            ends.append(fin)
+
+    return ends
+
+
+def _parsear_asociacion_uml2(
+    el: ET.Element,
+    por_id: dict[str, ET.Element],
+    id_a_nombre: dict[str, str],
+    *,
+    es_association_class: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Convierte <packagedElement xmi:type="uml:Association"> en relaciones.
+
+    Convención UML 2: el extremo con aggregation="composite"|"shared" tipa
+    la PARTE; el rombo se dibuja en el extremo opuesto (el TODO).
+    DevForge guarda el TODO como origen → si el extremo compuesto es uno,
+    el origen es el tipo del OTRO extremo.
+
+    Si `es_association_class` (uml:AssociationClass o asociación con clase
+    intermedia), la clase ya se importó aparte y aquí se generan DOS
+    relaciones origen→intermedia, intermedia→destino. La clase intermedia
+    en UML 2.x suele venir referenciada por un ownedEnd extra o por tener
+    el mismo xmi:id que la clase.
+    """
+    ends = _fines_asociacion_uml2(el, por_id)
+
+    # Resolver nombres de los extremos
+    nombres_ends: list[str] = []
+    for fin in ends:
+        tipo_ref = fin.attrib.get("type") or ""
+        nombre = id_a_nombre.get(tipo_ref)
+        if nombre is None:
+            ref = por_id.get(tipo_ref)
+            if ref is not None:
+                nombre = (ref.attrib.get("name") or "").strip() or None
+        nombres_ends.append(nombre or "")
+
+    # Filtrar extremos sin clase reconocible (p.ej. el end hacia la AC)
+    pares_validos = [
+        (fin, nombre)
+        for fin, nombre in zip(ends, nombres_ends)
+        if nombre
+    ]
+
+    if not es_association_class:
+        if len(pares_validos) < 2:
+            return []
+        return [_construir_relacion_uml2(pares_validos, el)]
+
+    # --- Association Class: separar el end que apunta a la propia clase ---
+    propia_id = _get_xmi_id(el) or ""
+    participantes = []
+    clase_intermedia = None
+    for fin, nombre in pares_validos:
+        tipo_ref = fin.attrib.get("type") or ""
+        ref = por_id.get(tipo_ref)
+        es_la_propia = tipo_ref == propia_id or (
+            ref is not None and _get_xmi_type(ref) == "uml:AssociationClass"
+        )
+        if es_la_propia and clase_intermedia is None:
+            clase_intermedia = nombre
+        else:
+            participantes.append((fin, nombre))
+
+    # Fallback: la clase intermedia es una AssociationClass con el mismo id
+    if clase_intermedia is None and propia_id in id_a_nombre:
+        clase_intermedia = id_a_nombre[propia_id]
+
+    if clase_intermedia is None or len(participantes) < 2:
+        # No se pudo identificar la estructura; tratar como asociación común
+        if len(participantes) >= 2:
+            return [_construir_relacion_uml2(participantes, el)]
+        return []
+
+    # Dos relaciones: participante1 → intermedia, intermedia → participante2
+    (_, nombre1), (_, nombre2) = participantes[0], participantes[1]
+    mult1 = _multiplicidad_uml2(participantes[0][0]) or "1"
+    mult2 = _multiplicidad_uml2(participantes[1][0]) or "1"
+
+    rel1 = {
+        "origen": nombre1,
+        "destino": clase_intermedia,
+        "tipo": "ASOCIACION",
+        "multiplicidad_origen": "1",
+        "multiplicidad_destino": mult1,
+        "nombre_asociacion": None,
+        "rol_origen": None,
+        "rol_destino": None,
+    }
+    rel2 = {
+        "origen": clase_intermedia,
+        "destino": nombre2,
+        "tipo": "ASOCIACION",
+        "multiplicidad_origen": mult2,
+        "multiplicidad_destino": "1",
+        "nombre_asociacion": None,
+        "rol_origen": None,
+        "rol_destino": None,
+    }
+    return [rel1, rel2]
+
+
+def _construir_relacion_uml2(
+    pares: list[tuple[ET.Element, str]],
+    el: ET.Element,
+) -> dict[str, Any]:
+    """Construye la relación neutral a partir de dos extremos UML 2."""
+    end0, nombre0 = pares[0]
+    end1, nombre1 = pares[1]
+
+    agg0 = (end0.attrib.get("aggregation") or "none").lower()
+    agg1 = (end1.attrib.get("aggregation") or "none").lower()
+
+    tipo = "ASOCIACION"
+    origen, destino = nombre0, nombre1
+    mult_origen = _multiplicidad_uml2(end0)
+    mult_destino = _multiplicidad_uml2(end1)
+    rol_origen = (end0.attrib.get("name") or "").strip() or None
+    rol_destino = (end1.attrib.get("name") or "").strip() or None
+
+    if agg1 in ("composite", "shared"):
+        # end1 tipa la parte → end0 es el TODO → origen = end0 (ya en orden)
+        tipo = "COMPOSICION" if agg1 == "composite" else "AGREGACION"
+    elif agg0 in ("composite", "shared"):
+        # end0 tipa la parte → end1 es el TODO → intercambiar
+        tipo = "COMPOSICION" if agg0 == "composite" else "AGREGACION"
+        origen, destino = nombre1, nombre0
+        mult_origen, mult_destino = mult_destino, mult_origen
+        rol_origen, rol_destino = rol_destino, rol_origen
+
+    nombre_asociacion = (el.attrib.get("name") or "").strip() or None
+
+    return {
+        "origen": origen,
+        "destino": destino,
+        "tipo": tipo,
+        "multiplicidad_origen": mult_origen,
+        "multiplicidad_destino": mult_destino,
+        "nombre_asociacion": nombre_asociacion,
+        "rol_origen": rol_origen,
+        "rol_destino": rol_destino,
+    }
+
+
+def _parsear_generalizacion_uml2(
+    el: ET.Element, id_a_nombre: dict[str, str]
+) -> Optional[dict[str, Any]]:
+    """
+    <packagedElement xmi:type="uml:Generalization"
+                     specific="hijo" general="padre"/>
+    """
+    child_id = el.attrib.get("specific") or ""
+    parent_id = el.attrib.get("general") or ""
+
+    origen = id_a_nombre.get(child_id)
+    destino = id_a_nombre.get(parent_id)
+
+    if not origen or not destino:
+        return None
+
+    return {
+        "origen": origen,
+        "destino": destino,
+        "tipo": "GENERALIZACION",
+        "multiplicidad_origen": None,
+        "multiplicidad_destino": None,
+        "nombre_asociacion": None,
+        "rol_origen": None,
+        "rol_destino": None,
+    }
+
+
+def _parsear_dependencia_uml2(
+    el: ET.Element, id_a_nombre: dict[str, str], tipo: str
+) -> Optional[dict[str, Any]]:
+    """
+    <packagedElement xmi:type="uml:Dependency|InterfaceRealization|Realization"
+                     client="origen" supplier="destino"/>
+    """
+    client = el.attrib.get("client") or ""
+    supplier = el.attrib.get("supplier") or ""
+
+    origen = None
+    for cid in client.split():
+        if cid in id_a_nombre:
+            origen = id_a_nombre[cid]
+            break
+    destino = None
+    for sid in supplier.split():
+        if sid in id_a_nombre:
+            destino = id_a_nombre[sid]
+            break
+
+    if not origen or not destino:
+        return None
+
+    return {
+        "origen": origen,
+        "destino": destino,
+        "tipo": tipo,
+        "multiplicidad_origen": None,
+        "multiplicidad_destino": None,
+        "nombre_asociacion": None,
+        "rol_origen": None,
+        "rol_destino": None,
+    }
+
+
+# ======================================================================
+# PARSER: DevForge AI (UML 2.5 / XMI 2.5) — formato propio
 # ======================================================================
 def _parsear_devforge(root: ET.Element) -> dict[str, Any]:
     """
-    Parser para el formato propio de DevForge AI (el que ya funcionaba).
-    Se mantiene intacto salvo que ahora se invoca desde el dispatcher.
+    Parser para el formato propio de DevForge AI.
     """
     id_a_nombre: dict[str, str] = {}
     clases: list[dict[str, Any]] = []
@@ -1086,6 +1709,12 @@ def _parse_relacion_devforge(
     if not tipo:
         return None
 
+    # El atributo type="..." (DevForge) es más específico que el tag:
+    # distingue AGREGACION/COMPOSICION que se exportan como <Association>.
+    tipo_atributo = el.attrib.get("type")
+    if tipo_atributo in _TIPO_A_TAG:
+        tipo = tipo_atributo
+
     source = el.attrib.get("source", "")
     target = el.attrib.get("target", "")
 
@@ -1095,12 +1724,12 @@ def _parse_relacion_devforge(
     if not origen_nombre or not destino_nombre:
         return None
 
-    try:
-        mult_o = validar_multiplicidad(el.attrib.get("sourceMultiplicity"))
-        mult_d = validar_multiplicidad(el.attrib.get("targetMultiplicity"))
-    except Exception:
-        mult_o = el.attrib.get("sourceMultiplicity")
-        mult_d = el.attrib.get("targetMultiplicity")
+    mult_o = _validar_multiplicidad_segura(
+        el.attrib.get("sourceMultiplicity")
+    )
+    mult_d = _validar_multiplicidad_segura(
+        el.attrib.get("targetMultiplicity")
+    )
 
     return {
         "origen": origen_nombre,
@@ -1123,7 +1752,7 @@ def _localname(tag: str) -> str:
 
 
 def _get_xmi_id(el: ET.Element) -> Optional[str]:
-    """Busca el xmi:id en cualquier namespace."""
+    """Busca el xmi:id en cualquier namespace (xmi:id o id)."""
     for k, v in el.attrib.items():
         if k.endswith("}id") or k == "id":
             return v
@@ -1143,10 +1772,14 @@ def _safe_float(value: Any, default: float) -> float:
     except (TypeError, ValueError):
         return default
 
+
+# ======================================================================
+# EXPORTACIÓN: formato Enterprise Architect (XMI 1.1 / UML 1.3)
+# ======================================================================
 def _diagrama_a_xmi_ea(diagrama: Any) -> str:
     """
     Serializa un Diagrama ORM en formato XMI 1.1 / UML 1.3 compatible
-    con Enterprise Architect.
+    con Enterprise Architect (opción "Import XMI 1.1").
     """
     import uuid
 
@@ -1163,16 +1796,21 @@ def _diagrama_a_xmi_ea(diagrama: Any) -> str:
     ET.SubElement(doc, "XMI.exporter").text = "DevForge AI"
     ET.SubElement(doc, "XMI.exporterVersion").text = "1.0"
     ET.SubElement(doc, "XMI.exporterID").text = str(uuid.uuid4().int)[:6]
+    ET.SubElement(header, "XMI.metamodel").attrib = {
+        "href": "UML.xml", "xmi.version": "1.3",
+    }
 
     # Content
     content = ET.SubElement(root, "XMI.content")
     model = ET.SubElement(content, "UML:Model", attrib={
         "name": getattr(diagrama, "nombre", "Modelo"),
         "xmi.id": f"MX_{getattr(diagrama, 'id', 0)}",
+        "isRoot": "false", "isLeaf": "false", "isAbstract": "false",
+        "visibility": "public",
     })
     owned = ET.SubElement(model, "UML:Namespace.ownedElement")
 
-    # Package (EA siempre anida en un Package)
+    # Package (EA anida el contenido en un Package)
     package = ET.SubElement(owned, "UML:Package", attrib={
         "name": getattr(diagrama, "nombre", "diagrama"),
         "xmi.id": f"EAPK_{getattr(diagrama, 'id', 0)}",
@@ -1186,24 +1824,31 @@ def _diagrama_a_xmi_ea(diagrama: Any) -> str:
     # Mapeo: id de clase → xmi.id generado
     id_a_xmi: dict[int, str] = {}
 
-    # Clases
+    # Clases e interfaces
     for clase in getattr(diagrama, "clases", []) or []:
         xmi_id = f"EAID_{clase.id}_{uuid.uuid4().hex[:8]}"
         id_a_xmi[clase.id] = xmi_id
         _clase_a_xml_ea(pkg_owned, clase, xmi_id)
 
+    for interfaz in getattr(diagrama, "interfaces", []) or []:
+        xmi_id = f"EAIF_{interfaz.id}_{uuid.uuid4().hex[:8]}"
+        id_a_xmi[f"if_{interfaz.id}"] = xmi_id
+        _interfaz_a_xml_ea(pkg_owned, interfaz, xmi_id)
+
     # Relaciones
     for relacion in getattr(diagrama, "relaciones", []) or []:
-        origen_xmi = id_a_xmi.get(relacion.id_clase_origen)
-        destino_xmi = id_a_xmi.get(relacion.id_clase_destino)
+        origen_key = relacion.id_clase_origen
+        destino_key = relacion.id_clase_destino
+        origen_xmi = id_a_xmi.get(origen_key) or id_a_xmi.get(f"if_{origen_key}")
+        destino_xmi = id_a_xmi.get(destino_key) or id_a_xmi.get(f"if_{destino_key}")
         if not origen_xmi or not destino_xmi:
             continue
         _relacion_a_xml_ea(pkg_owned, relacion, origen_xmi, destino_xmi)
 
-    # Diagrama visual (posiciones) — opcional pero útil para que EA lo abra bien
+    # Diagrama visual (posiciones) — útil para que EA lo abra con layout
     diagram = ET.SubElement(content, "UML:Diagram", attrib={
         "name": getattr(diagrama, "nombre", "diagrama"),
-        "xmi.id": f"EAID_{getattr(diagrama, 'id', 0)}",
+        "xmi.id": f"EAID_diag_{getattr(diagrama, 'id', 0)}",
         "diagramType": "ClassDiagram",
         "owner": f"EAPK_{getattr(diagrama, 'id', 0)}",
         "toolName": "DevForge AI",
@@ -1215,8 +1860,14 @@ def _diagrama_a_xmi_ea(diagrama: Any) -> str:
             continue
         left = int(clase.pos_x or 0)
         top = int(clase.pos_y or 0)
+        # Tamaño estimado según contenido (mínimo 140x80)
+        n_miembros = len(getattr(clase, "atributos", []) or []) + len(
+            getattr(clase, "operaciones", []) or []
+        )
+        ancho = max(140, int(getattr(clase, "_ancho", 0) or 0) or 140)
+        alto = max(80, 48 + n_miembros * 14)
         ET.SubElement(diagram_element, "UML:DiagramElement", attrib={
-            "geometry": f"Left={left};Top={top};Right={left + 90};Bottom={top + 70};",
+            "geometry": f"Left={left};Top={top};Right={left + ancho};Bottom={top + alto};",
             "subject": xmi_id,
             "seqno": str(clase.id),
         })
@@ -1241,19 +1892,26 @@ def _clase_a_xml_ea(parent: ET.Element, clase: Any, xmi_id: str) -> None:
         "isActive": "false",
     })
 
-    if clase.atributos:
+    if getattr(clase, "estereotipo", None):
+        st = ET.SubElement(class_el, "UML:ModelElement.stereotype")
+        ET.SubElement(st, "UML:Stereotype", attrib={"name": clase.estereotipo})
+
+    if clase.atributos or clase.operaciones:
         feature = ET.SubElement(class_el, "UML:Classifier.feature")
         for attr in clase.atributos:
             attr_el = ET.SubElement(feature, "UML:Attribute", attrib={
                 "name": attr.nombre,
                 "visibility": _vis_a_xmi(attr.visibilidad),
                 "changeable": "none",
-                "ownerScope": "instance",
+                "ownerScope": (
+                    "classifier" if getattr(attr, "es_estatico", False)
+                    else "instance"
+                ),
                 "targetScope": "instance",
             })
             # StructuralFeature.type (referencia al DataType)
             sft = ET.SubElement(attr_el, "UML:StructuralFeature.type")
-            tipo_ea = _DEVFORE_A_EA.get(attr.tipo_dato, "char")
+            tipo_ea = _DEVFORE_A_EA.get(attr.tipo_dato, attr.tipo_dato)
             ET.SubElement(sft, "UML:Classifier", attrib={
                 "xmi.idref": f"eaxmiid_{tipo_ea}",
             })
@@ -1266,15 +1924,121 @@ def _clase_a_xml_ea(parent: ET.Element, clase: Any, xmi_id: str) -> None:
                 "tag": "position", "value": str(attr.orden),
             })
 
+        for op in clase.operaciones:
+            op_el = ET.SubElement(feature, "UML:Operation", attrib={
+                "name": op.nombre,
+                "visibility": _vis_a_xmi(op.visibilidad),
+                "ownerScope": (
+                    "classifier" if getattr(op, "es_estatico", False)
+                    else "instance"
+                ),
+            })
+            # Parámetros de entrada (con su tipo como taggedValue)
+            params_container = ET.SubElement(
+                op_el, "UML:BehavioralFeature.parameter"
+            )
+            for param in getattr(op, "parametros", []) or []:
+                param_el = ET.SubElement(params_container, "UML:Parameter", attrib={
+                    "name": param.nombre,
+                    "kind": "in",
+                })
+                p_tipo = _DEVFORE_A_EA.get(
+                    getattr(param, "tipo_dato", "String") or "String", "String"
+                )
+                p_tv = ET.SubElement(param_el, "UML:ModelElement.taggedValue")
+                ET.SubElement(p_tv, "UML:TaggedValue", attrib={
+                    "tag": "type", "value": p_tipo,
+                })
+            # Tipo de retorno como taggedValue
+            tv_container = ET.SubElement(op_el, "UML:ModelElement.taggedValue")
+            tipo_retorno = _DEVFORE_A_EA.get(
+                getattr(op, "tipo_retorno", "void") or "void", "void"
+            )
+            ET.SubElement(tv_container, "UML:TaggedValue", attrib={
+                "tag": "returnType", "value": tipo_retorno,
+            })
+
+
+def _interfaz_a_xml_ea(parent: ET.Element, interfaz: Any, xmi_id: str) -> None:
+    """Genera un <UML:Interface> en formato EA."""
+    iface_el = ET.SubElement(parent, "UML:Interface", attrib={
+        "name": interfaz.nombre,
+        "xmi.id": xmi_id,
+        "visibility": "public",
+    })
+    if interfaz.operaciones:
+        feature = ET.SubElement(iface_el, "UML:Classifier.feature")
+        for op in interfaz.operaciones:
+            ET.SubElement(feature, "UML:Operation", attrib={
+                "name": op.nombre,
+                "visibility": "public",
+            })
+
 
 def _relacion_a_xml_ea(
     parent: ET.Element, relacion: Any, origen_xmi: str, destino_xmi: str
 ) -> None:
-    """Genera un <UML:Association> en formato EA."""
+    """
+    Genera la relación en formato EA:
+    - ASOCIACION/AGREGACION/COMPOSICION → <UML:Association> (con
+      aggregation en el extremo del TODO = origen, según UML 1.3).
+    - GENERALIZACION → <UML:Generalization child destino → parent origen>.
+    - DEPENDENCIA → <UML:Dependency client origen → supplier destino>.
+    - REALIZACION → <UML:Abstraction client origen → supplier destino>
+      con ea_type Realization.
+    """
+    tipo = relacion.tipo_relacion
     xmi_id = f"EAID_rel_{relacion.id}"
 
+    if tipo == "GENERALIZACION":
+        gen = ET.SubElement(parent, "UML:Generalization", attrib={
+            "xmi.id": xmi_id,
+            "visibility": "public",
+            # child hereda de parent: child=origen, parent=destino
+            "child": origen_xmi,
+            "parent": destino_xmi,
+        })
+        tv = ET.SubElement(gen, "UML:ModelElement.taggedValue")
+        ET.SubElement(tv, "UML:TaggedValue", attrib={
+            "tag": "ea_type", "value": "Generalization",
+        })
+        ET.SubElement(tv, "UML:TaggedValue", attrib={
+            "tag": "direction", "value": "Source -> Destination",
+        })
+        return
+
+    if tipo == "DEPENDENCIA":
+        dep = ET.SubElement(parent, "UML:Dependency", attrib={
+            "xmi.id": xmi_id,
+            "visibility": "public",
+            "client": origen_xmi,
+            "supplier": destino_xmi,
+        })
+        tv = ET.SubElement(dep, "UML:ModelElement.taggedValue")
+        ET.SubElement(tv, "UML:TaggedValue", attrib={
+            "tag": "ea_type", "value": "Dependency",
+        })
+        return
+
+    if tipo == "REALIZACION":
+        abs_el = ET.SubElement(parent, "UML:Abstraction", attrib={
+            "xmi.id": xmi_id,
+            "visibility": "public",
+            "client": origen_xmi,
+            "supplier": destino_xmi,
+        })
+        st = ET.SubElement(abs_el, "UML:ModelElement.stereotype")
+        ET.SubElement(st, "UML:Stereotype", attrib={"name": "realize"})
+        tv = ET.SubElement(abs_el, "UML:ModelElement.taggedValue")
+        ET.SubElement(tv, "UML:TaggedValue", attrib={
+            "tag": "ea_type", "value": "Realization",
+        })
+        return
+
+    # --- Asociación / Agregación / Composición ---
     assoc = ET.SubElement(parent, "UML:Association", attrib={
         "xmi.id": xmi_id,
+        "name": getattr(relacion, "nombre_asociacion", None) or "",
         "visibility": "public",
         "isRoot": "false",
         "isLeaf": "false",
@@ -1283,17 +2047,17 @@ def _relacion_a_xml_ea(
 
     tv_container = ET.SubElement(assoc, "UML:ModelElement.taggedValue")
     ET.SubElement(tv_container, "UML:TaggedValue", attrib={"tag": "ea_type", "value": "Association"})
-    if relacion.multiplicidad_origen:
+    if getattr(relacion, "multiplicidad_origen", None):
         ET.SubElement(tv_container, "UML:TaggedValue", attrib={"tag": "lb", "value": relacion.multiplicidad_origen})
-    if relacion.multiplicidad_destino:
+    if getattr(relacion, "multiplicidad_destino", None):
         ET.SubElement(tv_container, "UML:TaggedValue", attrib={"tag": "rb", "value": relacion.multiplicidad_destino})
 
     # Association.connection con dos AssociationEnd
     conn = ET.SubElement(assoc, "UML:Association.connection")
-    agg_origen = "composite" if relacion.tipo_relacion == "COMPOSICION" else (
-        "aggregate" if relacion.tipo_relacion == "AGREGACION" else "none"
+    agg_origen = "composite" if tipo == "COMPOSICION" else (
+        "aggregate" if tipo == "AGREGACION" else "none"
     )
-    ET.SubElement(conn, "UML:AssociationEnd", attrib={
+    end0 = ET.SubElement(conn, "UML:AssociationEnd", attrib={
         "visibility": "public",
         "multiplicity": relacion.multiplicidad_origen or "1",
         "aggregation": agg_origen,
@@ -1303,7 +2067,9 @@ def _relacion_a_xml_ea(
         "isNavigable": "true",
         "type": origen_xmi,
     })
-    ET.SubElement(conn, "UML:AssociationEnd", attrib={
+    if getattr(relacion, "rol_origen", None):
+        end0.set("name", relacion.rol_origen)
+    end1 = ET.SubElement(conn, "UML:AssociationEnd", attrib={
         "visibility": "public",
         "multiplicity": relacion.multiplicidad_destino or "1",
         "aggregation": "none",
@@ -1313,6 +2079,8 @@ def _relacion_a_xml_ea(
         "isNavigable": "true",
         "type": destino_xmi,
     })
+    if getattr(relacion, "rol_destino", None):
+        end1.set("name", relacion.rol_destino)
 
 
 def _declarar_datatypes_ea(parent: ET.Element, diagrama: Any) -> None:
@@ -1320,8 +2088,13 @@ def _declarar_datatypes_ea(parent: ET.Element, diagrama: Any) -> None:
     tipos_usados: set[str] = set()
     for clase in getattr(diagrama, "clases", []) or []:
         for attr in getattr(clase, "atributos", []) or []:
-            tipo_ea = _DEVFORE_A_EA.get(attr.tipo_dato, "char")
+            tipo_ea = _DEVFORE_A_EA.get(attr.tipo_dato, attr.tipo_dato)
             tipos_usados.add(tipo_ea)
+        for op in getattr(clase, "operaciones", []) or []:
+            tipo_ret = _DEVFORE_A_EA.get(
+                getattr(op, "tipo_retorno", "void") or "void", "void"
+            )
+            tipos_usados.add(tipo_ret)
 
     for tipo in sorted(tipos_usados):
         ET.SubElement(parent, "UML:DataType", attrib={
