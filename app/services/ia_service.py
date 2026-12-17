@@ -14,10 +14,11 @@ IMPORTANTE: la IA de visión (boceto/imagen) NO vive aquí, vive en
 """
 
 from typing import Any, Optional, Sequence
+import logging
+import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.core.exceptions import (
     AIServiceError,
     ForbiddenError,
@@ -37,6 +38,70 @@ from app.schemas.ia_schema import (
     PromptIARequest,
     RespuestaIA,
 )
+
+logger = logging.getLogger("devforge.ia")
+
+
+def _diagrama_a_acciones(diagrama: dict[str, Any]) -> list[AccionIAPropuesta]:
+    """
+    Convierte un diagrama normalizado ({"clases": [...], "relaciones": [...]})
+    en acciones propuestas que el cliente puede aplicar al confirmar:
+
+    - CREAR_CLASE_COMPLETA: clase con atributos y operaciones anidados.
+    - CREAR_RELACION: relación entre dos clases por nombre.
+
+    Esto permite que un solo prompt genere un diagrama completo de
+    N clases con sus relaciones, sin perder información.
+    """
+    acciones: list[AccionIAPropuesta] = []
+
+    for clase in diagrama.get("clases", []):
+        n_attrs = len(clase.get("atributos", []))
+        n_ops = len(clase.get("operaciones", []))
+        detalle = []
+        if n_attrs:
+            detalle.append(f"{n_attrs} atributo(s)")
+        if n_ops:
+            detalle.append(f"{n_ops} operación(es)")
+        desc = f"Crear la clase {clase['nombre']}"
+        if detalle:
+            desc += " con " + " y ".join(detalle)
+        acciones.append(
+            AccionIAPropuesta(
+                tipo="CREAR_CLASE_COMPLETA",
+                payload={
+                    "nombre": clase["nombre"],
+                    "es_abstracta": clase.get("es_abstracta", False),
+                    "estereotipo": clase.get("estereotipo"),
+                    "pos_x": clase.get("pos_x"),
+                    "pos_y": clase.get("pos_y"),
+                    "atributos": clase.get("atributos", []),
+                    "operaciones": clase.get("operaciones", []),
+                },
+                descripcion=desc,
+            )
+        )
+
+    for rel in diagrama.get("relaciones", []):
+        desc = f"Crear relación {rel['tipo']} {rel['origen']} → {rel['destino']}"
+        acciones.append(
+            AccionIAPropuesta(
+                tipo="CREAR_RELACION",
+                payload={
+                    "origen": rel["origen"],
+                    "destino": rel["destino"],
+                    "tipo": rel["tipo"],
+                    "multiplicidad_origen": rel.get("multiplicidad_origen"),
+                    "multiplicidad_destino": rel.get("multiplicidad_destino"),
+                    "nombre_asociacion": rel.get("nombre_asociacion"),
+                    "rol_origen": rel.get("rol_origen"),
+                    "rol_destino": rel.get("rol_destino"),
+                },
+                descripcion=desc,
+            )
+        )
+
+    return acciones
 
 
 class IAService:
@@ -215,7 +280,7 @@ class IAService:
         return InteraccionIAResponse.model_validate(interaccion)
 
     # ==================================================================
-    # PROVEEDOR IA (punto de extensión)
+    # PROVEEDOR IA
     # ==================================================================
     async def _invocar_proveedor_ia(
         self,
@@ -225,86 +290,130 @@ class IAService:
         canal: str,
     ) -> dict[str, Any]:
         """
-        Punto de extensión para el proveedor de IA (nube).
+        Invoca el proveedor de IA configurado.
 
-        Estrategia:
-        - `settings.AI_PROVIDER` selecciona el backend.
-        - Implementación por defecto: parser interno simple (heurística).
-        - Cuando se integre un proveedor externo (OpenAI, etc.), se agrega
-          un cliente aquí sin tocar el resto del servicio.
+        - Si `AI_PROVIDER != internal` y hay `AI_API_KEY`, se usa un LLM
+          (API OpenAI-compatible: OpenAI, DeepSeek, GLM, Groq, Ollama...).
+          El LLM puede devolver un DIAGRAMA COMPLETO (varias clases con
+          atributos/operaciones y relaciones entre ellas), no solo acciones
+          concretas.
+        - Si no, se usa el parser heurístico interno (mejorado), que sigue
+          reconociendo órdenes concretas sin conexión externa.
+
+        En ambos casos la respuesta se convierte en acciones propuestas
+        (CREAR_CLASE_COMPLETA, CREAR_RELACION, CREAR_CLASE, AGREGAR_ATRIBUTO)
+        que el cliente aplica al confirmar.
         """
-        proveedor = (settings.AI_PROVIDER or "internal").lower()
+        from app.ai.llm_client import LLMClient
 
-        if proveedor == "internal":
-            return self._parser_interno(prompt, contexto)
+        cliente = LLMClient()
+        if cliente.disponible():
+            try:
+                return await self._invocar_llm(cliente, prompt, contexto)
+            except Exception as exc:
+                # Registrar y caer al parser interno para no bloquear al usuario
+                logger.warning("LLM falló (%s); se usa el parser interno", exc)
 
-        # Extensible: if proveedor == "openai": return await self._call_openai(...)
-        raise AIServiceError(
-            f"Proveedor de IA no soportado todavía: '{proveedor}'"
+        return self._parser_interno(prompt, contexto)
+
+    async def _invocar_llm(
+        self,
+        cliente: Any,
+        prompt: str,
+        contexto: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Camino LLM: construye el prompt con contexto y normaliza la salida."""
+        from app.ai.uml_prompts import (
+            PROMPT_SISTEMA_TEXTO,
+            extraer_json,
+            normalizar_diagrama_ia,
         )
+
+        # Contexto opcional enviado por el cliente: clases ya existentes
+        clases_existentes: list[str] = []
+        if isinstance(contexto, dict):
+            existentes = contexto.get("clases_existentes") or []
+            if isinstance(existentes, list):
+                clases_existentes = [str(c) for c in existentes[:60]]
+
+        user_content = prompt.strip()
+        if clases_existentes:
+            user_content = (
+                f"Clases que ya existen en el diagrama: "
+                f"{', '.join(clases_existentes)}.\n\nSolicitud: {user_content}"
+            )
+
+        contenido = await cliente.chat_json(PROMPT_SISTEMA_TEXTO, user_content)
+        data = extraer_json(contenido)
+        if data is None:
+            raise AIServiceError(
+                "La IA no devolvió un JSON válido para el prompt"
+            )
+
+        texto_respuesta = str(data.get("texto_respuesta") or "").strip()
+        diagrama, advertencias = normalizar_diagrama_ia(data)
+        if advertencias:
+            texto_respuesta = (
+                f"{texto_respuesta}\n\nNotas: " + " ".join(advertencias)
+            ).strip()
+
+        # Convertir el diagrama normalizado en acciones propuestas
+        acciones = _diagrama_a_acciones(diagrama)
+
+        if not acciones and not texto_respuesta:
+            texto_respuesta = (
+                "No pude interpretar la solicitud como un diagrama. "
+                "Probá describiendo el sistema o las clases que necesitás."
+            )
+
+        return {
+            "texto_respuesta": texto_respuesta or "Diagrama generado.",
+            "acciones_propuestas": acciones,
+        }
 
     def _parser_interno(
         self, prompt: str, contexto: dict[str, Any]
     ) -> dict[str, Any]:
         """
-        Parser heurístico mínimo para prompts en español.
-        Reconoce órdenes simples como:
+        Parser heurístico offline para prompts en español (modo internal).
+
+        Reconoce órdenes concretas Y descripciones simples de sistemas:
           - "crea la clase Paciente"
           - "agrega el atributo nombre a la clase Paciente"
-        En producción se reemplaza por un modelo NLP real (online).
+          - "crea las clases Alumno, Curso y Profesor"
+          - "relaciona Alumno con Curso" / "Alumno hereda de Persona"
+          - descripciones con clases Capitalizadas ("diagrama de ventas con
+            Producto, Cliente y Venta")
+
+        Con un proveedor LLM configurado este parser queda como fallback.
         """
         texto = prompt.strip()
-        bajo = texto.lower()
-
         acciones: list[AccionIAPropuesta] = []
-        respuesta = (
-            "He recibido tu solicitud. Estas son las acciones que propongo:"
-        )
 
-        # CREAR_CLASE
-        if bajo.startswith(("crea la clase", "crear clase", "crea clase")):
-            nombre = self._extraer_nombre_despues_de(
-                texto, ["crea la clase", "crear clase", "crea clase"]
-            )
-            if nombre:
-                acciones.append(
-                    AccionIAPropuesta(
-                        tipo="CREAR_CLASE",
-                        payload={"nombre": nombre},
-                        descripcion=f"Crear la clase {nombre}",
-                    )
-                )
+        # Dividir en oraciones para soportar varias órdenes juntas
+        oraciones = [
+            o.strip() for o in re.split(r"[.;\n]", texto) if o.strip()
+        ]
 
-        # AGREGAR_ATRIBUTO
-        elif "atributo" in bajo and "clase" in bajo:
-            nombre_attr = self._extraer_nombre_despues_de(
-                texto, ["agrega el atributo", "agregar atributo", "agrega atributo"]
-            )
-            nombre_clase = self._extraer_nombre_despues_de(
-                texto, ["a la clase", "en la clase"]
-            )
-            if nombre_attr and nombre_clase:
-                acciones.append(
-                    AccionIAPropuesta(
-                        tipo="AGREGAR_ATRIBUTO",
-                        payload={
-                            "clase": nombre_clase,
-                            "atributo": nombre_attr,
-                            "tipo_dato": "String",
-                        },
-                        descripcion=(
-                            f"Agregar atributo {nombre_attr} "
-                            f"a la clase {nombre_clase}"
-                        ),
-                    )
-                )
+        for oracion in oraciones:
+            acciones.extend(self._acciones_de_oracion(oracion))
 
-        # Fallback genérico
+        # Descripción libre: "diagrama de X con A, B y C" -> clases sueltas
         if not acciones:
+            acciones.extend(self._clases_desde_descripcion(texto))
+
+        if acciones:
+            respuesta = (
+                "Propuesta lista. Revisá las acciones y aplicálas al diagrama."
+            )
+        else:
             respuesta = (
                 "No pude interpretar una acción concreta en tu solicitud. "
-                "Prueba con: 'crea la clase Paciente' o "
-                "'agrega el atributo nombre a la clase Paciente'."
+                "Configurá un proveedor de IA (AI_PROVIDER + AI_API_KEY) para "
+                "generar diagramas completos, o probá con órdenes como: "
+                "'crea la clase Paciente', 'crea las clases Alumno, Curso y "
+                "Profesor', 'agrega el atributo nombre a la clase Paciente' "
+                "o 'relaciona Alumno con Curso'."
             )
 
         return {
@@ -312,26 +421,159 @@ class IAService:
             "acciones_propuestas": acciones,
         }
 
+    def _acciones_de_oracion(self, oracion: str) -> list[AccionIAPropuesta]:
+        """Extrae acciones estructuradas de una oración en español."""
+        acciones: list[AccionIAPropuesta] = []
+
+        # --- AGREGAR_ATRIBUTO: "agrega/el atributo X a la clase Y" ---
+        m = re.search(
+            r"atributo\s+([A-Za-z_][\w]*)\s+(?:a|en|de)(?:\s+la)?\s+clase\s+"
+            r"([A-Za-z_][\w]*)",
+            oracion,
+            re.IGNORECASE,
+        )
+        if m:
+            nombre_clase = self._pascal(m.group(2))
+            nombre_attr = self._camel(m.group(1))
+            acciones.append(
+                AccionIAPropuesta(
+                    tipo="AGREGAR_ATRIBUTO",
+                    payload={
+                        "clase": nombre_clase,
+                        "atributo": nombre_attr,
+                        "tipo_dato": "String",
+                    },
+                    descripcion=(
+                        f"Agregar atributo {nombre_attr} "
+                        f"a la clase {nombre_clase}"
+                    ),
+                )
+            )
+            return acciones
+
+        # --- CREAR_RELACION: "relaciona X con Y", "X hereda de Y", ... ---
+        m = re.search(
+            r"(?:relaciona|asocia|conecta)\s+([A-Za-z_][\w]*)\s+con\s+"
+            r"([A-Za-z_][\w]*)",
+            oracion,
+            re.IGNORECASE,
+        )
+        tipo_detectado = "ASOCIACION"
+        if not m:
+            m = re.search(
+                r"([A-Za-z_][\w]*)\s+(?:hereda\s+de|extiende)\s+([A-Za-z_][\w]*)",
+                oracion,
+                re.IGNORECASE,
+            )
+            tipo_detectado = "GENERALIZACION"
+        if not m:
+            m = re.search(
+                r"([A-Za-z_][\w]*)\s+(?:implementa)\s+([A-Za-z_][\w]*)",
+                oracion,
+                re.IGNORECASE,
+            )
+            tipo_detectado = "REALIZACION"
+        if m:
+            acciones.append(
+                AccionIAPropuesta(
+                    tipo="CREAR_RELACION",
+                    payload={
+                        "origen": self._pascal(m.group(1)),
+                        "destino": self._pascal(m.group(2)),
+                        "tipo": tipo_detectado,
+                    },
+                    descripcion=(
+                        f"Crear relación {tipo_detectado} entre "
+                        f"{self._pascal(m.group(1))} y {self._pascal(m.group(2))}"
+                    ),
+                )
+            )
+            return acciones
+
+        # --- CREAR_CLASE (singular) ---
+        m = re.search(
+            r"(?:crea|crear|agrega|añade|add)\s+(?:la\s+|el\s+)?clase\s+"
+            r"([A-Za-z_][\w]*)",
+            oracion,
+            re.IGNORECASE,
+        )
+        if m:
+            nombre = self._pascal(m.group(1))
+            acciones.append(
+                AccionIAPropuesta(
+                    tipo="CREAR_CLASE",
+                    payload={"nombre": nombre},
+                    descripcion=f"Crear la clase {nombre}",
+                )
+            )
+            return acciones
+
+        # --- Clases múltiples: "crea las clases A, B y C" ---
+        m = re.search(
+            r"clases?\s+([A-Za-z_][\w]*(?:\s*(?:,|\by\b|\be\b|\band\b)\s*[A-Za-z_][\w]*)+)",
+            oracion,
+            re.IGNORECASE,
+        )
+        if m:
+            nombres = re.split(
+                r"\s*(?:,|\by\b|\be\b|\band\b)\s*", m.group(1).strip()
+            )
+            for nombre in nombres:
+                nombre = nombre.strip()
+                if not nombre:
+                    continue
+                nombre = self._pascal(nombre)
+                acciones.append(
+                    AccionIAPropuesta(
+                        tipo="CREAR_CLASE",
+                        payload={"nombre": nombre},
+                        descripcion=f"Crear la clase {nombre}",
+                    )
+                )
+            return acciones
+
+        return acciones
+
+    def _clases_desde_descripcion(
+        self, texto: str
+    ) -> list[AccionIAPropuesta]:
+        """
+        Último recurso offline: extrae nombres propios Capitalizados de una
+        descripción libre y los propone como clases. Es una aproximación
+        simple; con LLM configurado el resultado es mucho mejor.
+        """
+        if not re.search(r"diagrama|sistema|clases|modelo", texto.lower()):
+            return []
+        candidatos = re.findall(r"\b[A-Z][a-zA-Z0-9_]{2,}\b", texto)
+        excluidas = {
+            "Diagrama", "Sistema", "Clase", "Clases", "Uml", "UML", "DevForge",
+        }
+        vistas: list[str] = []
+        for c in candidatos:
+            if c in excluidas or c in vistas:
+                continue
+            vistas.append(c)
+        return [
+            AccionIAPropuesta(
+                tipo="CREAR_CLASE",
+                payload={"nombre": nombre},
+                descripcion=f"Crear la clase {nombre}",
+            )
+            for nombre in vistas[:8]
+        ]
+
     @staticmethod
-    def _extraer_nombre_despues_de(texto: str, prefijos: list[str]) -> Optional[str]:
-        """
-        Dada una frase y una lista de prefijos, devuelve la palabra/frase
-        inmediatamente posterior al primer prefijo encontrado (case-insensitive).
-        """
-        bajo = texto.lower()
-        for prefijo in prefijos:
-            idx = bajo.find(prefijo.lower())
-            if idx >= 0:
-                resto = texto[idx + len(prefijo):].strip()
-                if not resto:
-                    return None
-                # Tomar hasta el primer separador obvio
-                for sep in [",", ".", ";", " para ", " con ", " que "]:
-                    if sep in resto.lower():
-                        resto = resto[: resto.lower().find(sep)].strip()
-                # Solo la primera palabra/clase
-                return resto.split()[0] if resto else None
-        return None
+    def _pascal(nombre: str) -> str:
+        partes = re.split(r"[\s_\-]+", nombre.strip())
+        return "".join(p[0].upper() + p[1:] for p in partes if p)
+
+    @staticmethod
+    def _camel(nombre: str) -> str:
+        partes = re.split(r"[\s_\-]+", nombre.strip())
+        if not partes:
+            return nombre
+        primera = partes[0][0].lower() + partes[0][1:]
+        return primera + "".join(p[0].upper() + p[1:] for p in partes[1:])
 
     # ==================================================================
     # HELPERS
