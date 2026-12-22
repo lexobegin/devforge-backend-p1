@@ -456,6 +456,15 @@ class RelacionUML(Base):
 
     rol_destino: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
+    # Clase de asociación (Association Class / tabla intermedia M:N,
+    # UML 2.5.1 §11.5): clase que cualifica a esta relación y se dibuja
+    # unida a ella con una línea discontinua. Null si no aplica.
+    clase_asociacion_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("clases_uml.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
     # ------------------------------------------------------------------
     # Relaciones
     # ------------------------------------------------------------------
@@ -471,6 +480,10 @@ class RelacionUML(Base):
 
     clase_destino: Mapped["ClaseUML"] = relationship(
         "ClaseUML", foreign_keys=[id_clase_destino]
+    )
+
+    clase_asociacion: Mapped[Optional["ClaseUML"]] = relationship(
+        "ClaseUML", foreign_keys=[clase_asociacion_id]
     )
 
     def __repr__(self) -> str:

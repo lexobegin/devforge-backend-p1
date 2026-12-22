@@ -27,7 +27,7 @@ from app.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from app.models.diagrama import AtributoUML, ClaseUML, RelacionUML
+from app.models.diagrama import AtributoUML, ClaseUML, OperacionUML, RelacionUML
 from app.models.sincronizacion import ColaSincronizacionMovil
 from app.repositories.colaboracion_repository import (
     ParticipanteSesionRepository,
@@ -37,6 +37,7 @@ from app.repositories.diagrama_repository import (
     AtributoUMLRepository,
     ClaseUMLRepository,
     DiagramaRepository,
+    OperacionUMLRepository,
     RelacionUMLRepository,
 )
 from app.repositories.proyecto_repository import MiembroProyectoRepository
@@ -59,6 +60,7 @@ class SincronizacionService:
         self.diagramas = DiagramaRepository(db)
         self.clases = ClaseUMLRepository(db)
         self.atributos = AtributoUMLRepository(db)
+        self.operaciones = OperacionUMLRepository(db)
         self.relaciones = RelacionUMLRepository(db)
         self.miembros = MiembroProyectoRepository(db)
         self.sesiones = SesionColaboracionRepository(db)
@@ -300,13 +302,17 @@ class SincronizacionService:
 
         Tipos soportados hoy:
         - CREAR_CLASE
-        - MODIFICAR_CLASE
-        - ELIMINAR_CLASE
-        - AGREGAR_ATRIBUTO
-        - MODIFICAR_ATRIBUTO
-        - ELIMINAR_ATRIBUTO
-        - CREAR_RELACION
-        - ELIMINAR_RELACION
+        - MODIFICAR_CLASE / ELIMINAR_CLASE
+        - AGREGAR_ATRIBUTO / MODIFICAR_ATRIBUTO / ELIMINAR_ATRIBUTO
+        - AGREGAR_OPERACION / MODIFICAR_OPERACION / ELIMINAR_OPERACION
+        - CREAR_RELACION / MODIFICAR_RELACION / ELIMINAR_RELACION
+
+        Resolución de referencias (importante para offline):
+        Las operaciones que apuntan a una clase aceptan `id_clase` (int) O
+        `nombre_clase` (str). Esto permite sincronizar cambios hechos
+        offline sobre clases creadas offline (el cliente no conoce aún su
+        id real): como el batch se aplica FIFO, CREAR_CLASE ya insertó la
+        clase y las siguientes ops la encuentran por nombre.
         """
         op = tipo_operacion.upper()
 
@@ -322,14 +328,55 @@ class SincronizacionService:
             return await self._op_modificar_atributo(payload)
         if op == "ELIMINAR_ATRIBUTO":
             return await self._op_eliminar_atributo(payload)
+        if op == "AGREGAR_OPERACION":
+            return await self._op_agregar_operacion(payload)
+        if op == "MODIFICAR_OPERACION":
+            return await self._op_modificar_operacion(payload)
+        if op == "ELIMINAR_OPERACION":
+            return await self._op_eliminar_operacion(payload)
         if op == "CREAR_RELACION":
             return await self._op_crear_relacion(payload)
+        if op == "MODIFICAR_RELACION":
+            return await self._op_modificar_relacion(payload)
         if op == "ELIMINAR_RELACION":
             return await self._op_eliminar_relacion(payload)
 
         raise ValidationError(
             f"Tipo de operación offline no soportado: '{tipo_operacion}'"
         )
+
+    # ------------------------------------------------------------------
+    # Resolución de clases por id o nombre (offline)
+    # ------------------------------------------------------------------
+    async def _resolver_clase(
+        self, payload: dict[str, Any]
+    ) -> Optional[ClaseUML]:
+        """Resuelve la clase destino de una operación offline.
+
+        Orden: id_clase (si es un id real > 0) → nombre_clase dentro del
+        diagrama. Devuelve None si no se puede resolver.
+        """
+        id_crudo = payload.get("id_clase")
+        if id_crudo is not None:
+            try:
+                id_clase = int(id_crudo)
+            except (TypeError, ValueError):
+                id_clase = 0
+            if id_clase > 0:
+                clase = await self.clases.get_by_id(id_clase)
+                if clase is not None:
+                    return clase
+
+        nombre = str(payload.get("nombre_clase") or "").strip()
+        id_diagrama = payload.get("id_diagrama")
+        if nombre and id_diagrama is not None:
+            try:
+                return await self.clases.get_by_nombre(
+                    int(id_diagrama), nombre
+                )
+            except (TypeError, ValueError):
+                return None
+        return None
 
     # ------------------------------------------------------------------
     # Operaciones individuales
@@ -364,11 +411,11 @@ class SincronizacionService:
         return clase.id
 
     async def _op_modificar_clase(self, payload: dict[str, Any]) -> int:
-        clase_id = self._require_int(payload, "id_clase")
-        clase = await self.clases.get_by_id(clase_id)
+        clase = await self._resolver_clase(payload)
         if clase is None:
             raise _ConflictoDeEdicion(
-                "La clase a modificar fue eliminada en el servidor"
+                "La clase a modificar fue eliminada en el servidor "
+                "(o no se pudo resolver id/nombre)"
             )
 
         # Conflicto si alguien la renombró por otra vía
@@ -395,26 +442,28 @@ class SincronizacionService:
         return clase.id
 
     async def _op_eliminar_clase(self, payload: dict[str, Any]) -> Optional[int]:
-        clase_id = self._require_int(payload, "id_clase")
-        clase = await self.clases.get_by_id(clase_id)
+        clase = await self._resolver_clase(payload)
         if clase is None:
-            # Ya fue eliminada: no es conflicto, es idempotente
-            return clase_id
+            # Ya fue eliminada (o era una clase offline que nunca llegó a
+            # crearse): no es conflicto, es idempotente
+            return int(payload.get("id_clase") or 0) or None
+        clase_id = clase.id
         # Eliminar relaciones asociadas antes
         await self.relaciones.delete_by_clase(clase_id)
         await self.clases.delete(clase)
         return clase_id
 
     async def _op_agregar_atributo(self, payload: dict[str, Any]) -> int:
-        clase_id = self._require_int(payload, "id_clase")
         nombre = self._require_str(payload, "nombre")
         tipo_dato = payload.get("tipo_dato", "String")
 
-        clase = await self.clases.get_by_id(clase_id)
+        clase = await self._resolver_clase(payload)
         if clase is None:
             raise _ConflictoDeEdicion(
-                "La clase destino del atributo no existe en el servidor"
+                "La clase destino del atributo no existe en el servidor "
+                "(o no se pudo resolver id/nombre)"
             )
+        clase_id = clase.id
 
         orden = payload.get("orden")
         if orden is None:
@@ -433,11 +482,11 @@ class SincronizacionService:
         return attr.id
 
     async def _op_modificar_atributo(self, payload: dict[str, Any]) -> int:
-        atributo_id = self._require_int(payload, "id_atributo")
-        attr = await self.atributos.get_by_id(atributo_id)
+        attr = await self._resolver_atributo(payload)
         if attr is None:
             raise _ConflictoDeEdicion(
-                "El atributo a modificar fue eliminado en el servidor"
+                "El atributo a modificar fue eliminado en el servidor "
+                "(o no se pudo resolver id/nombre)"
             )
 
         if "nombre" in payload and payload["nombre"]:
@@ -457,18 +506,94 @@ class SincronizacionService:
         return attr.id
 
     async def _op_eliminar_atributo(self, payload: dict[str, Any]) -> Optional[int]:
-        atributo_id = self._require_int(payload, "id_atributo")
-        attr = await self.atributos.get_by_id(atributo_id)
+        attr = await self._resolver_atributo(payload)
         if attr is None:
-            return atributo_id
+            # Ya no existe: idempotente
+            return int(payload.get("id_atributo") or 0) or None
+        atributo_id = attr.id
         await self.atributos.delete(attr)
         return atributo_id
+
+    # ------------------------------------------------------------------
+    # Operaciones UML (offline)
+    # ------------------------------------------------------------------
+    async def _op_agregar_operacion(self, payload: dict[str, Any]) -> int:
+        nombre = self._require_str(payload, "nombre")
+
+        clase = await self._resolver_clase(payload)
+        if clase is None:
+            raise _ConflictoDeEdicion(
+                "La clase destino de la operación no existe en el servidor "
+                "(o no se pudo resolver id/nombre)"
+            )
+        clase_id = clase.id
+
+        orden = payload.get("orden")
+        if orden is None:
+            orden = await self.operaciones.next_orden(clase_id)
+
+        op = OperacionUML(
+            id_clase=clase_id,
+            nombre=nombre,
+            tipo_retorno=payload.get("tipo_retorno") or "void",
+            visibilidad=payload.get("visibilidad", "+"),
+            es_estatico=bool(payload.get("es_estatico", False)),
+            orden=orden,
+        )
+        op = await self.operaciones.create(op)
+        return op.id
+
+    async def _op_modificar_operacion(self, payload: dict[str, Any]) -> int:
+        op = await self._resolver_operacion(payload)
+        if op is None:
+            raise _ConflictoDeEdicion(
+                "La operación a modificar fue eliminada en el servidor "
+                "(o no se pudo resolver id/nombre)"
+            )
+
+        if "nombre" in payload and payload["nombre"]:
+            op.nombre = payload["nombre"]
+        if "tipo_retorno" in payload and payload["tipo_retorno"]:
+            op.tipo_retorno = payload["tipo_retorno"]
+        if "visibilidad" in payload:
+            op.visibilidad = payload["visibilidad"]
+        if "es_estatico" in payload:
+            op.es_estatico = bool(payload["es_estatico"])
+        if "orden" in payload and payload["orden"] is not None:
+            op.orden = payload["orden"]
+
+        await self.operaciones.update(op)
+        return op.id
+
+    async def _op_eliminar_operacion(self, payload: dict[str, Any]) -> Optional[int]:
+        op = await self._resolver_operacion(payload)
+        if op is None:
+            # Ya no existe: idempotente
+            return int(payload.get("id_operacion") or 0) or None
+        operacion_id = op.id
+        await self.operaciones.delete(op)
+        return operacion_id
 
     async def _op_crear_relacion(self, payload: dict[str, Any]) -> int:
         id_diagrama = self._require_int(payload, "id_diagrama")
         origen = self._require_int(payload, "id_clase_origen")
         destino = self._require_int(payload, "id_clase_destino")
         tipo = payload.get("tipo_relacion", "ASOCIACION")
+
+        # Fallback por nombre: si el cliente no conoce aún los ids reales
+        # (clases creadas offline), resolvemos por nombre dentro del diagrama.
+        if origen <= 0 or await self.clases.get_by_id(origen) is None:
+            nombre_o = str(payload.get("clase_origen_nombre") or "").strip()
+            if nombre_o:
+                co_tmp = await self.clases.get_by_nombre(id_diagrama, nombre_o)
+                if co_tmp is not None:
+                    origen = co_tmp.id
+        if destino <= 0 or await self.clases.get_by_id(destino) is None:
+            nombre_d = str(payload.get("clase_destino_nombre") or "").strip()
+            if nombre_d:
+                cd_tmp = await self.clases.get_by_nombre(id_diagrama, nombre_d)
+                if cd_tmp is not None:
+                    destino = cd_tmp.id
 
         # Conflicto si alguna de las clases ya no existe
         co = await self.clases.get_by_id(origen)
@@ -499,13 +624,145 @@ class SincronizacionService:
         relacion = await self.relaciones.create(relacion)
         return relacion.id
 
-    async def _op_eliminar_relacion(self, payload: dict[str, Any]) -> Optional[int]:
-        relacion_id = self._require_int(payload, "id_relacion")
-        relacion = await self.relaciones.get_by_id(relacion_id)
+    async def _op_modificar_relacion(self, payload: dict[str, Any]) -> int:
+        relacion = await self._resolver_relacion(payload)
         if relacion is None:
-            return relacion_id
+            raise _ConflictoDeEdicion(
+                "La relación a modificar no existe en el servidor "
+                "(o no se pudo resolver id/clases)"
+            )
+
+        if "multiplicidad_origen" in payload:
+            relacion.multiplicidad_origen = payload["multiplicidad_origen"]
+        if "multiplicidad_destino" in payload:
+            relacion.multiplicidad_destino = payload["multiplicidad_destino"]
+        if "nombre_asociacion" in payload:
+            relacion.nombre_asociacion = payload["nombre_asociacion"]
+        if "rol_origen" in payload:
+            relacion.rol_origen = payload["rol_origen"]
+        if "rol_destino" in payload:
+            relacion.rol_destino = payload["rol_destino"]
+
+        await self.relaciones.update(relacion)
+        return relacion.id
+
+    async def _op_eliminar_relacion(self, payload: dict[str, Any]) -> Optional[int]:
+        relacion = await self._resolver_relacion(payload)
+        if relacion is None:
+            # Ya no existe: idempotente
+            return int(payload.get("id_relacion") or 0) or None
+        relacion_id = relacion.id
         await self.relaciones.delete(relacion)
         return relacion_id
+
+    # ------------------------------------------------------------------
+    # Resolución por nombre (atributos / operaciones / relaciones)
+    # ------------------------------------------------------------------
+    async def _resolver_atributo(
+        self, payload: dict[str, Any]
+    ) -> Optional[AtributoUML]:
+        """Resuelve un atributo por id real, o por (clase + nombre)."""
+        id_crudo = payload.get("id_atributo")
+        if id_crudo is not None:
+            try:
+                id_atributo = int(id_crudo)
+            except (TypeError, ValueError):
+                id_atributo = 0
+            if id_atributo > 0:
+                attr = await self.atributos.get_by_id(id_atributo)
+                if attr is not None:
+                    return attr
+
+        clase = await self._resolver_clase(payload)
+        nombre_attr = str(
+            payload.get("nombre_atributo") or payload.get("nombre") or ""
+        ).strip()
+        if clase is not None and nombre_attr:
+            items = await self.atributos.list_by_clase(clase.id)
+            for a in items:
+                if (a.nombre or "").strip().lower() == nombre_attr.lower():
+                    return a
+        return None
+
+    async def _resolver_operacion(
+        self, payload: dict[str, Any]
+    ) -> Optional[OperacionUML]:
+        """Resuelve una operación por id real, o por (clase + nombre)."""
+        id_crudo = payload.get("id_operacion")
+        if id_crudo is not None:
+            try:
+                id_operacion = int(id_crudo)
+            except (TypeError, ValueError):
+                id_operacion = 0
+            if id_operacion > 0:
+                op = await self.operaciones.get_by_id(id_operacion)
+                if op is not None:
+                    return op
+
+        clase = await self._resolver_clase(payload)
+        nombre_op = str(
+            payload.get("nombre_operacion") or payload.get("nombre") or ""
+        ).strip()
+        if clase is not None and nombre_op:
+            items = await self.operaciones.list_by_clase(clase.id)
+            for o in items:
+                if (o.nombre or "").strip().lower() == nombre_op.lower():
+                    return o
+        return None
+
+    async def _resolver_relacion(
+        self, payload: dict[str, Any]
+    ) -> Optional[RelacionUML]:
+        """Resuelve una relación por id real, o por (origen, destino, tipo)."""
+        id_crudo = payload.get("id_relacion")
+        if id_crudo is not None:
+            try:
+                id_relacion = int(id_crudo)
+            except (TypeError, ValueError):
+                id_relacion = 0
+            if id_relacion > 0:
+                rel = await self.relaciones.get_by_id(id_relacion)
+                if rel is not None:
+                    return rel
+
+        id_diagrama = payload.get("id_diagrama")
+        if id_diagrama is None:
+            return None
+        try:
+            id_diagrama = int(id_diagrama)
+        except (TypeError, ValueError):
+            return None
+
+        origen = destino = 0
+        try:
+            origen = int(payload.get("id_clase_origen") or 0)
+            destino = int(payload.get("id_clase_destino") or 0)
+        except (TypeError, ValueError):
+            pass
+
+        if origen <= 0:
+            nombre_o = str(payload.get("clase_origen_nombre") or "").strip()
+            co = (
+                await self.clases.get_by_nombre(id_diagrama, nombre_o)
+                if nombre_o
+                else None
+            )
+            origen = co.id if co else 0
+        if destino <= 0:
+            nombre_d = str(payload.get("clase_destino_nombre") or "").strip()
+            cd = (
+                await self.clases.get_by_nombre(id_diagrama, nombre_d)
+                if nombre_d
+                else None
+            )
+            destino = cd.id if cd else 0
+
+        tipo = str(payload.get("tipo_relacion") or "ASOCIACION").upper()
+        if origen > 0 and destino > 0:
+            return await self.relaciones.get_entre_clases(
+                id_diagrama, origen, destino, tipo
+            )
+        return None
 
     # ------------------------------------------------------------------
     # Helpers varios

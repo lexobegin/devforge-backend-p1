@@ -173,6 +173,24 @@ class ClaseUMLRepository:
         result = await self.db.execute(stmt.limit(1))
         return result.scalar_one_or_none() is not None
 
+    async def get_by_nombre(
+        self, diagrama_id: int, nombre: str
+    ) -> Optional[ClaseUML]:
+        """Busca una clase por nombre (case-insensitive) dentro del diagrama.
+
+        Lo usa la sincronización offline para resolver referencias cuando
+        el cliente aún no conoce el id real de la clase.
+        """
+        result = await self.db.execute(
+            select(ClaseUML)
+            .where(
+                ClaseUML.id_diagrama == diagrama_id,
+                func.lower(ClaseUML.nombre) == nombre.strip().lower(),
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def create(self, clase: ClaseUML) -> ClaseUML:
         self.db.add(clase)
         await self.db.flush()
@@ -498,6 +516,30 @@ class RelacionUMLRepository:
             .limit(1)
         )
         return result.scalar_one_or_none() is not None
+
+    async def get_entre_clases(
+        self,
+        diagrama_id: int,
+        id_clase_origen: int,
+        id_clase_destino: int,
+        tipo_relacion: str,
+    ) -> Optional[RelacionUML]:
+        """Devuelve la relación entre dos clases del tipo dado (o None).
+
+        La usa la sincronización offline para modificar/eliminar relaciones
+        cuando el cliente no conoce el id real (referencias por nombre).
+        """
+        result = await self.db.execute(
+            select(RelacionUML)
+            .where(
+                RelacionUML.id_diagrama == diagrama_id,
+                RelacionUML.id_clase_origen == id_clase_origen,
+                RelacionUML.id_clase_destino == id_clase_destino,
+                RelacionUML.tipo_relacion == tipo_relacion,
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
 
     async def create(self, relacion: RelacionUML) -> RelacionUML:
         self.db.add(relacion)

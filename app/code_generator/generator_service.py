@@ -346,7 +346,17 @@ class GeneratorService:
             "",
             "La colección Postman está en `postman/` para probar la API.",
         ]
-        (proyecto_dir / "README.md").write_text("\n".join(lineas), encoding="utf-8")
+        contenido = "\n".join(lineas)
+
+        # 1) Copia en la raíz del proyecto generado (visible junto a
+        #    backend/ y backend.zip).
+        (proyecto_dir / "README.md").write_text(contenido, encoding="utf-8")
+
+        # 2) Copia DENTRO de backend/ para que el README viaje dentro del
+        #    backend.zip (el ZIP empaqueta únicamente la carpeta backend/).
+        (proyecto_dir / "backend" / "README.md").write_text(
+            contenido, encoding="utf-8"
+        )
 
     # ------------------------------------------------------------------
     # Persistencia del mapeo

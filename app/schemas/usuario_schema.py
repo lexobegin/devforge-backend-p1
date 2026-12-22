@@ -69,6 +69,18 @@ class UsuarioResponse(UsuarioBase):
 
 
 # ======================================================================
+# Búsqueda (selector de miembros con buscador)
+# ======================================================================
+class UsuarioBusquedaResponse(BaseModel):
+    """Datos mínimos para el buscador de usuarios (agregar miembros)."""
+
+    id: int
+    nombre_completo: str
+    email: EmailStr
+    activo: bool
+
+
+# ======================================================================
 # Autenticación
 # ======================================================================
 class UsuarioLogin(BaseModel):

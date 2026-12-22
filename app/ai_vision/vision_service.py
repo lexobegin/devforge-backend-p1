@@ -53,20 +53,22 @@ class VisionService:
         idioma: str = "es",
     ) -> VisionReconocimientoResponse:
         """
-        Ejecuta el reconocimiento completo.
+        Ejecuta el reconocimiento completo con AUTO-DETECCIÓN online/offline:
 
-        Estrategia:
-        1. Si hay LLM de visión configurado → usarlo.
-        2. Si el LLM falla o no hay configurado → pipeline local.
+        1. NUBE  — proveedor configurado + internet → modelo multimodal
+                   (GPT-4o, Gemini, GLM-4V, qwen-vl vía OpenRouter…).
+        2. LOCAL — Ollama local (gratis, sin clave) con modelo de visión.
+        3. INTERNO — pipeline local OpenCV + OCR + heurísticas.
         """
         if not imagen_bytes:
             raise BadRequestError("La imagen está vacía")
 
-        from app.ai.llm_client import LLMClient
+        from app.ai.provider import resolver_cliente_ia
 
-        cliente = LLMClient()
-        if cliente.disponible():
+        cliente, modo, detalle = resolver_cliente_ia(requiere_vision=True)
+        if cliente is not None:
             try:
+                logger.info("IA visión usando %s (%s)", modo, detalle)
                 return await self._reconocer_con_llm(
                     cliente,
                     imagen_bytes=imagen_bytes,
@@ -74,7 +76,9 @@ class VisionService:
                 )
             except Exception as exc:
                 logger.warning(
-                    "LLM de visión falló (%s); se usa el pipeline local", exc
+                    "IA %s de visión falló (%s); se usa el pipeline local",
+                    modo,
+                    exc,
                 )
 
         return self._reconocer_local(

@@ -84,6 +84,8 @@ def _diagrama_a_acciones(diagrama: dict[str, Any]) -> list[AccionIAPropuesta]:
 
     for rel in diagrama.get("relaciones", []):
         desc = f"Crear relación {rel['tipo']} {rel['origen']} → {rel['destino']}"
+        if rel.get("clase_asociacion"):
+            desc += f" (clase de asociación: {rel['clase_asociacion']})"
         acciones.append(
             AccionIAPropuesta(
                 tipo="CREAR_RELACION",
@@ -96,6 +98,7 @@ def _diagrama_a_acciones(diagrama: dict[str, Any]) -> list[AccionIAPropuesta]:
                     "nombre_asociacion": rel.get("nombre_asociacion"),
                     "rol_origen": rel.get("rol_origen"),
                     "rol_destino": rel.get("rol_destino"),
+                    "clase_asociacion": rel.get("clase_asociacion"),
                 },
                 descripcion=desc,
             )
@@ -290,29 +293,31 @@ class IAService:
         canal: str,
     ) -> dict[str, Any]:
         """
-        Invoca el proveedor de IA configurado.
+        Invoca el proveedor de IA con AUTO-DETECCIÓN online/offline:
 
-        - Si `AI_PROVIDER != internal` y hay `AI_API_KEY`, se usa un LLM
-          (API OpenAI-compatible: OpenAI, DeepSeek, GLM, Groq, Ollama...).
-          El LLM puede devolver un DIAGRAMA COMPLETO (varias clases con
-          atributos/operaciones y relaciones entre ellas), no solo acciones
-          concretas.
-        - Si no, se usa el parser heurístico interno (mejorado), que sigue
-          reconociendo órdenes concretas sin conexión externa.
+        1. NUBE  — `AI_PROVIDER != internal` + `AI_API_KEY` + internet:
+           LLM vía API OpenAI-compatible (OpenAI, Gemini, Groq, GLM,
+           DeepSeek, OpenRouter…). Puede devolver un DIAGRAMA COMPLETO.
+        2. LOCAL — sin clave o sin internet: Ollama local (gratuito) si
+           está corriendo (`AI_LOCAL_BASE_URL`).
+        3. INTERNO — parser heurístico offline (siempre disponible).
 
-        En ambos casos la respuesta se convierte en acciones propuestas
+        En todos los casos la respuesta se convierte en acciones propuestas
         (CREAR_CLASE_COMPLETA, CREAR_RELACION, CREAR_CLASE, AGREGAR_ATRIBUTO)
         que el cliente aplica al confirmar.
         """
-        from app.ai.llm_client import LLMClient
+        from app.ai.provider import resolver_cliente_ia
 
-        cliente = LLMClient()
-        if cliente.disponible():
+        cliente, modo, detalle = resolver_cliente_ia()
+        if cliente is not None:
             try:
+                logger.info("IA chat usando %s (%s)", modo, detalle)
                 return await self._invocar_llm(cliente, prompt, contexto)
             except Exception as exc:
                 # Registrar y caer al parser interno para no bloquear al usuario
-                logger.warning("LLM falló (%s); se usa el parser interno", exc)
+                logger.warning(
+                    "IA %s falló (%s); se usa el parser interno", modo, exc
+                )
 
         return self._parser_interno(prompt, contexto)
 

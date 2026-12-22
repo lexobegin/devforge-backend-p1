@@ -7,6 +7,7 @@ al entorno activo (desarrollo o producción) usando Pydantic Settings v2.
 """
 
 from functools import lru_cache
+from pathlib import Path
 from typing import List, Literal
 
 from pydantic import Field, field_validator
@@ -105,12 +106,34 @@ class Settings(BaseSettings):
     # (ej. "openai") activa el cliente LLM de app/ai/llm_client.py, que
     # funciona con cualquier API OpenAI-compatible (OpenAI, DeepSeek, GLM,
     # Groq, OpenRouter, Ollama…): solo hay que ajustar AI_BASE_URL.
-    AI_PROVIDER: str = "internal"
+    #AI_PROVIDER: str = "internal"
+    #AI_API_KEY: str = ""
+    #AI_BASE_URL: str = "https://api.openai.com/v1"
+    #AI_MODEL_TEXT: str = "gpt-4o-mini"
+    #AI_MODEL_VISION: str = "gpt-4o"
+    #AI_TIMEOUT_SECONDS: int = 60
+
+    AI_PROVIDER: str = "groq"
     AI_API_KEY: str = ""
-    AI_BASE_URL: str = "https://api.openai.com/v1"
-    AI_MODEL_TEXT: str = "gpt-4o-mini"
-    AI_MODEL_VISION: str = "gpt-4o"
+    AI_BASE_URL: str = "https://api.groq.com/openai/v1"
+    AI_MODEL_TEXT: str = "qwen/qwen3.8-27b"
+    AI_MODEL_VISION: str = "qwen/qwen3.8-27b"
     AI_TIMEOUT_SECONDS: int = 60
+
+    # ------------------------------------------------------------------
+    # IA local (modo offline, gratuita vía Ollama)
+    # ------------------------------------------------------------------
+    # Ollama expone una API OpenAI-compatible en /v1. Instalar Ollama y:
+    #   ollama pull qwen2.5:7b          (texto)
+    #   ollama pull qwen2.5vl:7b        (visión: lee diagramas en imágenes)
+    # El backend la usa automáticamente cuando no hay clave de nube o no
+    # hay conexión a internet.
+    AI_LOCAL_BASE_URL: str = "http://localhost:11434/v1"
+    AI_LOCAL_MODEL_TEXT: str = "qwen2.5:7b"
+    AI_LOCAL_MODEL_VISION: str = "qwen2.5vl:7b"
+    AI_LOCAL_TIMEOUT_SECONDS: int = 300
+    # Sonda de conectividad (segundos). 0 = desactivar la detección online/offline.
+    AI_NET_PROBE_SECONDS: int = 2
 
     # ------------------------------------------------------------------
     # Almacenamiento / archivos
@@ -158,6 +181,23 @@ class Settings(BaseSettings):
     @property
     def IS_PRODUCTION(self) -> bool:
         return self.APP_ENV == "production"
+
+    @property
+    def BASE_DIR(self) -> Path:
+        """Raíz del proyecto backend (carpeta que contiene `app/`)."""
+        return Path(__file__).resolve().parent.parent
+
+    @property
+    def EXPORT_DIR_ABS(self) -> Path:
+        """Carpeta de exports SIEMPRE anclada a la raíz del backend.
+        Evita que la ruta dependa del cwd del proceso (uvicorn, gunicorn,
+        systemd, etc.) y que los archivos exportados "desaparezcan".
+        """
+        return (self.BASE_DIR / self.EXPORT_DIR).resolve()
+
+    @property
+    def UPLOAD_DIR_ABS(self) -> Path:
+        return (self.BASE_DIR / self.UPLOAD_DIR).resolve()
 
 
 @lru_cache
