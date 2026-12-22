@@ -10,6 +10,7 @@ Reglas clave:
   (excepto ADMIN de la plataforma).
 """
 
+import logging
 from typing import Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +27,7 @@ from app.repositories.proyecto_repository import (
     ProyectoRepository,
 )
 from app.repositories.usuario_repository import UsuarioRepository
+from app.schemas.notificacion_schema import NotificacionCreate
 from app.schemas.proyecto_schema import (
     MiembroProyectoCreate,
     MiembroProyectoResponse,
@@ -35,6 +37,9 @@ from app.schemas.proyecto_schema import (
     ProyectoResponse,
     ProyectoUpdate,
 )
+from app.services.notificacion_service import NotificacionService
+
+logger = logging.getLogger("devforge")
 
 
 class ProyectoService:
@@ -277,6 +282,39 @@ class ProyectoService:
         miembro = await self.miembros.create(miembro)
         await self.db.commit()
         await self.db.refresh(miembro)
+
+        # ------------------------------------------------------------------
+        # Notificar al usuario agregado (requisito: la persona invitada debe
+        # enterarse de que la agregaron al proyecto). Si la notificación
+        # falla, NO debe romper la operación principal.
+        # ------------------------------------------------------------------
+        try:
+            invitador = await self.usuarios.get_by_id(usuario_id)
+            nombre_invitador = (
+                invitador.nombre_completo if invitador else "Un usuario"
+            )
+            await NotificacionService(db=self.db).crear(
+                NotificacionCreate(
+                    id_usuario=nuevo_usuario.id,
+                    tipo="MIEMBRO_AGREGADO",
+                    mensaje=(
+                        f"{nombre_invitador} te agregó al proyecto "
+                        f"«{proyecto.nombre}» como "
+                        f"{datos.rol_en_proyecto}."
+                    ),
+                    id_referencia=proyecto.id,
+                ),
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "No se pudo notificar MIEMBRO_AGREGADO "
+                "(usuario=%s, proyecto=%s): %s",
+                datos.id_usuario,
+                proyecto_id,
+                exc,
+            )
+
         return MiembroProyectoResponse.model_validate(miembro)
 
     async def cambiar_rol_miembro(

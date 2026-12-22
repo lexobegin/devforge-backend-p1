@@ -27,6 +27,7 @@ from typing import Optional
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from jose import JWTError
 from sqlalchemy import select
+from starlette.websockets import WebSocketState
 
 from app.core.security import TOKEN_TYPE_ACCESS, decode_token
 from app.database import AsyncSessionLocal
@@ -130,7 +131,33 @@ async def collaboration_endpoint(
     # ------------------------------------------------------------------
     try:
         while True:
-            raw = await websocket.receive_text()
+            # Si el navegador cerró el socket durante el handshake (React
+            # StrictMode en desarrollo, recarga de la página, cambio rápido
+            # de diagrama...), el estado ya no es CONNECTED. Salimos limpio
+            # en vez de chocar con
+            # RuntimeError: 'WebSocket is not connected. Need to call "accept" first.'
+            if (
+                websocket.client_state != WebSocketState.CONNECTED
+                or websocket.application_state != WebSocketState.CONNECTED
+            ):
+                logger.info(
+                    "WS cerrado durante el handshake: diagrama=%s usuario=%s",
+                    diagrama_id,
+                    usuario.id,
+                )
+                break
+            try:
+                raw = await websocket.receive_text()
+            except RuntimeError:
+                # receive_text() sobre un socket que ya no está conectado:
+                # el cliente se fue a mitad del apretón de manos. NO es un
+                # error del servidor.
+                logger.info(
+                    "WS abandonado antes del primer mensaje: diagrama=%s usuario=%s",
+                    diagrama_id,
+                    usuario.id,
+                )
+                break
             mensaje = parse_message(raw)
 
             if mensaje is None:
@@ -150,6 +177,9 @@ async def collaboration_endpoint(
 
     except WebSocketDisconnect:
         logger.info("WS desconectado por el cliente: usuario=%s", usuario.id)
+    except RuntimeError as exc:
+        # Cierre del socket a mitad de sesión (recarga, StrictMode, etc.)
+        logger.info("WS socket ya cerrado (usuario=%s): %s", usuario.id, exc)
     except Exception as exc:
         logger.exception("Error inesperado en WS: %s", exc)
     finally:
@@ -225,6 +255,18 @@ async def _procesar_mensaje(
     # Presencia (cursor, selección) — broadcast directo, no se persiste
     # ------------------------------------------------------------------
     if tipo in ("cursor_moved", "selection_changed"):
+        await manager.broadcast(
+            id_diagrama,
+            build_message(tipo, payload, sender=sender),
+            excluir_conexion=id_conexion,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # Posición de clase en vivo (drag) — broadcast SIN historial para no
+    # inundar la bitácora. El guardado en BD lo hace el cliente por REST.
+    # ------------------------------------------------------------------
+    if tipo == "class_moved":
         await manager.broadcast(
             id_diagrama,
             build_message(tipo, payload, sender=sender),

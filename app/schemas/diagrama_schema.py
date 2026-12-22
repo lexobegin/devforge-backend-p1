@@ -264,6 +264,9 @@ class RelacionUMLBase(BaseModel):
     nombre_asociacion: Optional[str] = Field(None, max_length=100)
     rol_origen: Optional[str] = Field(None, max_length=100)
     rol_destino: Optional[str] = Field(None, max_length=100)
+    # Clase de asociación (tabla intermedia M:N) unida a esta relación
+    # con línea discontinua (UML 2.5.1 §11.5). Null si no aplica.
+    clase_asociacion_id: Optional[int] = Field(None, gt=0)
 
 
 class RelacionUMLCreate(RelacionUMLBase):
@@ -279,6 +282,7 @@ class RelacionUMLUpdate(BaseModel):
     nombre_asociacion: Optional[str] = Field(None, max_length=100)
     rol_origen: Optional[str] = Field(None, max_length=100)
     rol_destino: Optional[str] = Field(None, max_length=100)
+    clase_asociacion_id: Optional[int] = Field(None, gt=0)
 
 
 class RelacionUMLResponse(RelacionUMLBase):

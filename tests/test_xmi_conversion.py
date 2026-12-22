@@ -227,14 +227,23 @@ def test_ea11_import_completo():
     assert rel["multiplicidad_origen"] == "1..*"
     assert rel["multiplicidad_destino"] == "1..*"
 
-    # 2) Clase de asociación: Alumno→Inscripcion e Inscripcion→Curso
-    par1 = [r for r in asoc if r["origen"] == "Alumno" and r["destino"] == "Inscripcion"]
-    par2 = [r for r in asoc if r["origen"] == "Inscripcion" and r["destino"] == "Curso"]
-    assert par1 and par2, f"clase de asociación no interpretada: {asoc}"
-    assert par1[0]["multiplicidad_origen"] == "1"
-    assert par1[0]["multiplicidad_destino"] == "1..*"
-    assert par2[0]["multiplicidad_origen"] == "0..*"
-    assert par2[0]["multiplicidad_destino"] == "1"
+    # 2) Clase de asociación (tabla intermedia M:N): UNA sola relación
+    #    Alumno—Curso con las multiplicidades de la asociación principal y
+    #    `clase_asociacion` = Inscripcion (igual que dibuja EA: la clase
+    #    intermedia cuelga de la asociación con línea discontinua).
+    ac = [
+        r for r in asoc
+        if r.get("clase_asociacion") == "Inscripcion"
+    ]
+    assert ac, f"clase de asociación no interpretada: {asoc}"
+    assert {ac[0]["origen"], ac[0]["destino"]} == {"Alumno", "Curso"}
+    assert ac[0]["multiplicidad_origen"] == "1..*"
+    assert ac[0]["multiplicidad_destino"] == "0..*"
+    # No debe generarse el par Alumno→Inscripcion→Curso (dos relaciones)
+    assert not [
+        r for r in asoc
+        if r["destino"] == "Inscripcion" or r["origen"] == "Inscripcion"
+    ], "la clase intermedia no debe quedar conectada con 2 relaciones"
 
     # 3) Composición: el rombo estaba en el SEGUNDO extremo (Curso=todo)
     #    → DevForge debe dejar origen=Curso (todo), destino=Tema (parte)
@@ -363,11 +372,10 @@ def test_uml21_import():
     assert comp["multiplicidad_destino"] == "1..*"
 
     # Asociación realiza: Pedido(0..*) -- Cliente(1)
+    # (se excluye la relación de la clase de asociación LineaPedido)
     asoc = next(
         r for r in relaciones
-        if r["tipo"] == "ASOCIACION" and "LineaPedido" not in (
-            r["origen"], r["destino"]
-        )
+        if r["tipo"] == "ASOCIACION" and r.get("clase_asociacion") is None
     )
     assert {asoc["origen"], asoc["destino"]} == {"Cliente", "Pedido"}
     assert asoc["nombre_asociacion"] == "realiza"
@@ -380,16 +388,18 @@ def test_uml21_import():
     dep = next(r for r in relaciones if r["tipo"] == "DEPENDENCIA")
     assert dep["origen"] == "Pedido" and dep["destino"] == "Producto"
 
-    # Clase de asociación LineaPedido → 2 relaciones
-    ac1 = next(
-        r for r in relaciones
-        if r["origen"] == "Pedido" and r["destino"] == "LineaPedido"
+    # Clase de asociación LineaPedido → UNA relación Pedido—Producto
+    # con clase_asociacion = LineaPedido (estilo EA: línea discontinua)
+    ac = next(
+        r for r in relaciones if r.get("clase_asociacion") == "LineaPedido"
     )
-    ac2 = next(
+    assert {ac["origen"], ac["destino"]} == {"Pedido", "Producto"}
+    assert ac["tipo"] == "ASOCIACION"
+    # No debe haber relaciones directas con la clase intermedia
+    assert not [
         r for r in relaciones
-        if r["origen"] == "LineaPedido" and r["destino"] == "Producto"
-    )
-    assert ac1 and ac2
+        if r["origen"] == "LineaPedido" or r["destino"] == "LineaPedido"
+    ]
 
 
 # ======================================================================
@@ -448,6 +458,7 @@ class _FakeRel:
         self.nombre_asociacion = kw.get("nombre_asociacion")
         self.rol_origen = kw.get("rol_origen")
         self.rol_destino = kw.get("rol_destino")
+        self.clase_asociacion_id = kw.get("clase_asociacion_id")
 
 
 class _FakeDiagrama:
@@ -601,12 +612,79 @@ def test_multiplicidades_especiales_ea():
     assert asoc[0]["multiplicidad_origen"] == "2..*"
 
 
+def test_clase_asociacion_roundtrip():
+    """
+    Association Class (tabla intermedia M:N) estilo EA 15:
+    - DevForge → EA 1.1: la asociación lleva taggedValue "associationclass"
+      hacia la clase intermedia (y la clase, hacia la asociación).
+    - Re-importar ese XMI devuelve UNA relación Alumno—Curso con
+      clase_asociacion = Inscripcion.
+    - Round-trip en formato DevForge propio.
+    """
+    diagrama = _FakeDiagrama(
+        clases=[
+            _FakeClase(id=30, nombre="Alumno", pos_x=40, pos_y=60),
+            _FakeClase(id=31, nombre="Curso", pos_x=320, pos_y=60),
+            _FakeClase(
+                id=32,
+                nombre="Inscripcion",
+                pos_x=180,
+                pos_y=220,
+                atributos=[_FakeAttr(401, "fecha", "Date", "-")],
+            ),
+        ],
+        relaciones=[
+            _FakeRel(
+                id=700,
+                id_clase_origen=30,
+                id_clase_destino=31,
+                tipo_relacion="ASOCIACION",
+                multiplicidad_origen="1..*",
+                multiplicidad_destino="1..*",
+                nombre_asociacion="inscribe",
+                clase_asociacion_id=32,
+            ),
+        ],
+    )
+
+    # --- Formato DevForge: round-trip con clase_asociacion ---
+    xmi_df = diagrama_a_xmi(diagrama, formato="devforge")
+    assert 'associationClass="clase_32"' in xmi_df
+    est_df = xmi_a_estructura(xmi_df)
+    ac_df = [
+        r for r in est_df["relaciones"]
+        if r.get("clase_asociacion") == "Inscripcion"
+    ]
+    assert ac_df, est_df["relaciones"]
+    assert {ac_df[0]["origen"], ac_df[0]["destino"]} == {"Alumno", "Curso"}
+    assert ac_df[0]["multiplicidad_origen"] == "1..*"
+    assert ac_df[0]["multiplicidad_destino"] == "1..*"
+
+    # --- Formato EA 1.1: taggedValue associationclass en ambos lados ---
+    xmi_ea = diagrama_a_xmi(diagrama, formato="ea")
+    assert 'tag="associationclass"' in xmi_ea
+    est_ea = xmi_a_estructura(xmi_ea)
+    ac_ea = [
+        r for r in est_ea["relaciones"]
+        if r.get("clase_asociacion") == "Inscripcion"
+    ]
+    assert ac_ea, est_ea["relaciones"]
+    assert {ac_ea[0]["origen"], ac_ea[0]["destino"]} == {"Alumno", "Curso"}
+    assert ac_ea[0]["nombre_asociacion"] == "inscribe"
+    # La clase intermedia queda como clase normal (con sus atributos)
+    inscripciones = [
+        c for c in est_ea["clases"] if c["nombre"] == "Inscripcion"
+    ]
+    assert inscripciones and inscripciones[0]["atributos"][0]["nombre"] == "fecha"
+
+
 if __name__ == "__main__":
     import traceback
 
     fallas = 0
     for fn in [test_ea11_import_completo, test_uml21_import,
-               test_roundtrip_devforge, test_multiplicidades_especiales_ea]:
+               test_roundtrip_devforge, test_multiplicidades_especiales_ea,
+               test_clase_asociacion_roundtrip]:
         try:
             fn()
             print(f"PASS  {fn.__name__}")

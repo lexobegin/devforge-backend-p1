@@ -17,6 +17,7 @@ from app.core.security import hash_password
 from app.models.usuario import Usuario
 from app.repositories.usuario_repository import UsuarioRepository
 from app.schemas.usuario_schema import (
+    UsuarioBusquedaResponse,
     UsuarioCreate,
     UsuarioResponse,
     UsuarioUpdate,
@@ -53,6 +54,28 @@ class UsuarioService:
         if usuario is None:
             raise NotFoundError("Usuario no encontrado")
         return UsuarioResponse.model_validate(usuario)
+
+    async def buscar(
+        self, q: str, *, limit: int = 20
+    ) -> list[UsuarioBusquedaResponse]:
+        """
+        Búsqueda de usuarios por nombre/email para el selector de miembros.
+        Disponible para cualquier usuario autenticado: solo expone id,
+        nombre y email de cuentas activas.
+        """
+        termino = (q or "").strip()
+        if len(termino) < 1:
+            return []
+        items = await self.usuarios.buscar(termino, limit=limit)
+        return [
+            UsuarioBusquedaResponse(
+                id=u.id,
+                nombre_completo=u.nombre_completo,
+                email=str(u.email),
+                activo=bool(u.activo),
+            )
+            for u in items
+        ]
 
     async def obtener_por_email(self, email: str) -> UsuarioResponse:
         usuario = await self.usuarios.get_by_email(email)

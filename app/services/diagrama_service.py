@@ -768,6 +768,23 @@ class DiagramaService:
                 "Ya existe una relación de ese tipo entre esas dos clases"
             )
 
+        # Validar clase de asociación (si viene): debe pertenecer al mismo
+        # diagrama y ser distinta de origen/destino.
+        if datos.clase_asociacion_id is not None:
+            if datos.clase_asociacion_id in (
+                datos.id_clase_origen,
+                datos.id_clase_destino,
+            ):
+                raise ValidationError(
+                    "La clase de asociación debe ser distinta de las clases "
+                    "participantes de la relación"
+                )
+            clase_asoc = await self.clases.get_by_id(datos.clase_asociacion_id)
+            if clase_asoc is None or clase_asoc.id_diagrama != diagrama_id:
+                raise ValidationError(
+                    "La clase de asociación no pertenece a este diagrama"
+                )
+
         self._validar_multiplicidad(datos.multiplicidad_origen)
         self._validar_multiplicidad(datos.multiplicidad_destino)
 
@@ -781,6 +798,7 @@ class DiagramaService:
             nombre_asociacion=datos.nombre_asociacion,
             rol_origen=datos.rol_origen,
             rol_destino=datos.rol_destino,
+            clase_asociacion_id=datos.clase_asociacion_id,
         )
         relacion = await self.relaciones.create(relacion)
         await self.db.commit()
@@ -830,6 +848,25 @@ class DiagramaService:
             relacion.rol_origen = datos.rol_origen
         if datos.rol_destino is not None:
             relacion.rol_destino = datos.rol_destino
+        if "clase_asociacion_id" in datos.model_fields_set:
+            if datos.clase_asociacion_id is None:
+                # El cliente puede QUITAR la clase de asociación enviando null
+                relacion.clase_asociacion_id = None
+            else:
+                if datos.clase_asociacion_id in (
+                    relacion.id_clase_origen,
+                    relacion.id_clase_destino,
+                ):
+                    raise ValidationError(
+                        "La clase de asociación debe ser distinta de las clases "
+                        "participantes de la relación"
+                    )
+                clase_asoc = await self.clases.get_by_id(datos.clase_asociacion_id)
+                if clase_asoc is None or clase_asoc.id_diagrama != relacion.id_diagrama:
+                    raise ValidationError(
+                        "La clase de asociación no pertenece a este diagrama"
+                    )
+                relacion.clase_asociacion_id = datos.clase_asociacion_id
 
         await self.relaciones.update(relacion)
         await self.db.commit()

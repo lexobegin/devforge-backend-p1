@@ -13,9 +13,11 @@ Responsabilidades:
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.core.exceptions import register_exception_handlers
@@ -191,6 +193,54 @@ app.include_router(
 # Se activará cuando implementemos app/websocket/collaboration_ws.py
 from app.websocket import collaboration_ws
 app.include_router(collaboration_ws.router)
+
+
+# ----------------------------------------------------------------------
+# Archivos exportados (XMI/XML) — se sirven en:
+#   http://<backend>/exports/<archivo>.xmi
+# Igual que el campo download_url que devuelve el endpoint de exportación.
+# La carpeta se ancla a la raíz del backend (no al cwd del proceso).
+#
+# IMPORTANTE: se usa una subclase que fuerza el header
+# `Content-Disposition: attachment` para que el NAVEGADOR DESCARGUE el
+# archivo en vez de abrir una pestaña mostrando el código XML.
+# ----------------------------------------------------------------------
+_exports_dir = settings.EXPORT_DIR_ABS
+_exports_dir.mkdir(parents=True, exist_ok=True)
+
+
+class DescargasStaticFiles(StaticFiles):
+    """StaticFiles que fuerza la descarga directa de los archivos servidos.
+
+    Por defecto, StaticFiles sirve los .xml/.xmi con media type text/xml y
+    sin Content-Disposition, por lo que el navegador los RENDERIZA en una
+    pestaña. Con `attachment` el navegador los descarga directamente.
+
+    Se sobreescribe `get_response` (async en todas las versiones de
+    Starlette) para no acoplarnos a la firma de `file_response`, que
+    cambió de async a sync entre versiones.
+    """
+
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        response = await super().get_response(path, scope)
+
+        # Solo tocamos respuestas exitosas (no 304/404)
+        if getattr(response, "status_code", 500) == 200:
+            nombre = Path(path).name
+            response.headers["Content-Disposition"] = (
+                f'attachment; filename="{nombre}"'
+            )
+            # FileResponse fija Content-Type en su constructor; se cambia
+            # directamente en los headers (el .media_type ya no aplica).
+            response.headers["content-type"] = "application/xml"
+        return response
+
+
+app.mount(
+    "/exports",
+    DescargasStaticFiles(directory=str(_exports_dir)),
+    name="exports",
+)
 
 
 # ----------------------------------------------------------------------

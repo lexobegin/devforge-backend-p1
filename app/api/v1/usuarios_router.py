@@ -23,6 +23,7 @@ from app.core.dependencies import get_current_active_user, require_admin
 from app.database import get_db
 from app.models.usuario import Usuario
 from app.schemas.usuario_schema import (
+    UsuarioBusquedaResponse,
     UsuarioCreate,
     UsuarioResponse,
     UsuarioUpdate,
@@ -30,6 +31,33 @@ from app.schemas.usuario_schema import (
 from app.services.usuario_service import UsuarioService
 
 router = APIRouter()
+
+
+# ======================================================================
+# GET /buscar — Buscar usuarios (cualquier usuario autenticado)
+# ======================================================================
+# IMPORTANTE: declarado ANTES de "/{usuario_id}" para que FastAPI no
+# interprete "buscar" como un id.
+@router.get(
+    "/buscar",
+    response_model=list[UsuarioBusquedaResponse],
+    summary="Buscar usuarios por nombre o email",
+    description=(
+        "Búsqueda parcial (case-insensitive) por nombre o email. La usa el "
+        "selector con buscador al agregar miembros a un proyecto. Devuelve "
+        "solo datos mínimos de cuentas activas; no requiere ser ADMIN."
+    ),
+)
+async def buscar_usuarios(
+    q: str = Query(
+        ..., min_length=1, max_length=100, description="Texto a buscar"
+    ),
+    limit: int = Query(20, ge=1, le=50, description="Máx. resultados"),
+    current_user: Usuario = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[UsuarioBusquedaResponse]:
+    service = UsuarioService(db)
+    return await service.buscar(q, limit=limit)
 
 
 # ======================================================================

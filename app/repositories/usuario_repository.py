@@ -63,6 +63,30 @@ class UsuarioRepository:
         result = await self.db.execute(stmt.limit(1))
         return result.scalar_one_or_none() is not None
 
+    async def buscar(
+        self,
+        q: str,
+        *,
+        limit: int = 20,
+        incluir_inactivos: bool = False,
+    ) -> Sequence[Usuario]:
+        """
+        Busca usuarios por nombre o email (búsqueda parcial, case-insensitive).
+        Usado por el selector "con buscador" al agregar miembros a un proyecto;
+        devuelve solo datos mínimos, por lo que está abierta a cualquier
+        usuario autenticado.
+        """
+        termino = f"%{q.strip()}%"
+        stmt = select(Usuario).where(
+            (Usuario.nombre_completo.ilike(termino))
+            | (Usuario.email.ilike(termino))
+        )
+        if not incluir_inactivos:
+            stmt = stmt.where(Usuario.activo.is_(True))
+        stmt = stmt.order_by(Usuario.nombre_completo.asc()).limit(limit)
+        result = await self.db.execute(stmt)
+        return result.scalars().all()
+
     # ------------------------------------------------------------------
     # Escrituras
     # ------------------------------------------------------------------

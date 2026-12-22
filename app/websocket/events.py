@@ -41,6 +41,8 @@ EventType = Literal[
     "class_created",
     "class_updated",
     "class_deleted",
+    # Posición en vivo (drag; broadcast sin historial)
+    "class_moved",
     # Cambios sobre atributos
     "attribute_created",
     "attribute_updated",

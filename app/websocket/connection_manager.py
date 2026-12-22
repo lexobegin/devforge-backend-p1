@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from fastapi import WebSocket
+from starlette.websockets import WebSocketState
 
 logger = logging.getLogger("devforge.ws")
 
@@ -230,9 +231,18 @@ class ConnectionManager:
         Usa un lock por conexión para serializar envíos concurrentes
         (varios broadcasts simultáneos al mismo socket).
         """
+        ws = info.websocket
+        # No intentar enviar sobre sockets que ya no están conectados
+        # (el cliente cerró durante el handshake o a mitad de sesión):
+        # evita el ruido 'Error enviando por WS' y el RuntimeError interno.
+        if (
+            ws.application_state != WebSocketState.CONNECTED
+            or ws.client_state != WebSocketState.CONNECTED
+        ):
+            return
         async with info.lock:
             try:
-                await info.websocket.send_json(mensaje)
+                await ws.send_json(mensaje)
             except Exception as exc:
                 logger.warning(
                     "Error enviando por WS (usuario=%s): %s",

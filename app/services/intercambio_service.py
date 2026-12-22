@@ -357,6 +357,9 @@ class IntercambioService:
                 nombre_asociacion=rel_data.get("nombre_asociacion"),
                 rol_origen=rel_data.get("rol_origen"),
                 rol_destino=rel_data.get("rol_destino"),
+                clase_asociacion_id=nombre_a_id.get(
+                    (rel_data.get("clase_asociacion") or "").lower()
+                ),
             )
             await self.relaciones.create(relacion)
             resumen["relaciones_insertadas"] += 1
@@ -371,10 +374,11 @@ class IntercambioService:
         formato: str,
     ) -> str:
         """
-        Guarda el archivo XMI en disco bajo EXPORT_DIR.
+        Guarda el archivo XMI en disco bajo EXPORT_DIR (anclado a la raíz
+        del backend, independiente del cwd del proceso).
         Devuelve la ruta relativa (no absoluta) para persistir en BD.
         """
-        base_dir = Path(settings.EXPORT_DIR).resolve()
+        base_dir = settings.EXPORT_DIR_ABS
         base_dir.mkdir(parents=True, exist_ok=True)
 
         extension = "xmi" if formato == "XMI" else "xml"
@@ -390,9 +394,17 @@ class IntercambioService:
             return nombre
 
     def _construir_url_descarga(self, ruta_relativa: str) -> str:
-        """URL de descarga (relativa al backend público)."""
+        """
+        URL de descarga del archivo exportado.
+        El backend monta la carpeta /exports como estática (ver main.py),
+        así que esta URL abre/descarga el archivo directamente en el
+        navegador, sin cabecera de autenticación.
+        """
+        from urllib.parse import quote
+
         base = settings.BACKEND_PUBLIC_URL.rstrip("/")
-        return f"{base}/{settings.EXPORT_DIR.strip('/')}/{ruta_relativa}"
+        ruta_segura = quote(ruta_relativa)
+        return f"{base}/{settings.EXPORT_DIR.strip('/')}/{ruta_segura}"
 
     async def _require_miembro(self, proyecto_id: int, usuario_id: int) -> None:
         miembro = await self.miembros.get_by_proyecto_usuario(

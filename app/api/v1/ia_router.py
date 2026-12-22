@@ -29,6 +29,27 @@ router = APIRouter()
 
 
 # ======================================================================
+# ESTADO DE LA IA (online / offline)
+# ======================================================================
+@router.get(
+    "/estado",
+    summary="Estado de la IA (modo online/offline)",
+    description=(
+        "Informa qué proveedor se usará en este momento: nube (si hay "
+        "AI_API_KEY e internet), local (Ollama, gratuito, sin clave) o "
+        "interno (parsers heurísticos offline). La UI lo consulta para "
+        "mostrar el modo de operación."
+    ),
+)
+async def estado_ia_endpoint(
+    _current_user: Usuario = Depends(get_current_active_user),
+) -> dict:
+    from app.ai.provider import estado_ia
+
+    return estado_ia()
+
+
+# ======================================================================
 # PROMPT (VOZ / TEXTO)
 # ======================================================================
 @router.post(

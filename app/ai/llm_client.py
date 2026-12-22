@@ -158,6 +158,24 @@ class LLMClient:
                               if k != "response_format"}
             resp = await _post(payload_sin_rf)
 
+        # El modelo configurado no existe en el proveedor (rotan seguido en
+        # plataformas gratuitas como Groq / ModelScope) → AUTO-DESCUBRIR un
+        # modelo alternativo vía GET /models y reintentar UNA vez.
+        if resp.status_code == 404:
+            es_vision = modelo == self.model_vision
+            alternativo = await self._descubrir_modelo_alternativo(
+                vision=es_vision
+            )
+            if alternativo and alternativo != modelo:
+                logger.warning(
+                    "Modelo '%s' no disponible (404); usando '%s' "
+                    "descubierto en /models",
+                    modelo,
+                    alternativo,
+                )
+                payload["model"] = alternativo
+                resp = await _post(payload)
+
         if resp.status_code >= 400:
             detalle = resp.text[:500]
             logger.error("LLM %s → HTTP %s: %s", modelo, resp.status_code, detalle)
@@ -176,3 +194,50 @@ class LLMClient:
         if not contenido or not contenido.strip():
             raise AIServiceError("El proveedor de IA devolvió una respuesta vacía")
         return contenido
+
+    # ------------------------------------------------------------------
+    # Auto-descubrimiento de modelos (proveedores gratuitos rotan IDs)
+    # ------------------------------------------------------------------
+    async def _descubrir_modelo_alternativo(
+        self, *, vision: bool = False
+    ) -> Optional[str]:
+        """
+        Consulta GET {base_url}/models y elige un modelo alternativo:
+        - visión: busca IDs con pistas multimodales (vl, vision, scout, 4o…)
+        - texto:  prefiere IDs con pistas de modelo generalista
+        Devuelve None si no pudo listar o no hay candidatos.
+        """
+        try:
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+            async with httpx.AsyncClient(timeout=15) as client:
+                r = await client.get(f"{self.base_url}/models", headers=headers)
+            if r.status_code >= 400:
+                return None
+            datos = r.json().get("data", []) or []
+            ids = [
+                str(m.get("id"))
+                for m in datos
+                if isinstance(m, dict) and m.get("id")
+            ]
+        except Exception:  # noqa: BLE001 — cualquier fallo → sin alternativa
+            return None
+
+        if not ids:
+            return None
+
+        if vision:
+            claves = ("vl", "vision", "scout", "4o", "multimodal", "image")
+            candidatos = [
+                i for i in ids if any(k in i.lower() for k in claves)
+            ]
+        else:
+            preferidos = (
+                "70b", "32b", "120b", "versatile", "instant", "flash",
+                "turbo", "chat",
+            )
+            candidatos = [
+                i for i in ids if any(k in i.lower() for k in preferidos)
+            ] or ids
+
+        # Determinista: el primero ordenado alfabéticamente
+        return sorted(candidatos)[0] if candidatos else None

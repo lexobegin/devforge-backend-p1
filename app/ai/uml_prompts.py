@@ -94,8 +94,12 @@ extremo ("1", "0..1", "*", "1..*", "0..*", "2..5", etc.). Si no hay texto visibl
 - "nombre_asociacion": la etiqueta de texto sobre la línea, si existe; si no, null.
 - "rol_origen"/"rol_destino": nombres de rol junto a los extremos, si existen; si no, null.
 - Si la imagen muestra una clase de asociación (tabla intermedia conectada con línea \
-discontinua a una asociación entre dos clases), crea la clase intermedia normal y genera \
-DOS relaciones: participante1 → intermedia e intermedia → participante2.
+discontinua a una asociación entre dos clases, ej. Alumno — Curso con la clase \
+Inscripcion colgando de la línea): crea la clase intermedia como clase normal con sus \
+atributos, y genera UNA SOLA relación entre las dos clases participantes con las \
+multiplicidades dibujadas en la asociación principal, agregando el campo \
+"clase_asociacion": "<nombre de la clase intermedia>". NO crees relaciones entre los \
+participantes y la clase intermedia.
 
 Ejemplo de respuesta:
 {"texto_respuesta": "Diagrama con 4 clases y 5 relaciones reconstruido.",
@@ -131,7 +135,8 @@ Estructura de una clase:
 Estructura de una relación:
 {"origen": "Producto", "destino": "Categoria", "tipo": "ASOCIACION",
  "multiplicidad_origen": "*", "multiplicidad_destino": "1",
- "nombre_asociacion": "pertenece", "rol_origen": null, "rol_destino": null}
+ "nombre_asociacion": "pertenece", "rol_origen": null, "rol_destino": null,
+ "clase_asociacion": null}
 
 REGLAS:
 - Si el usuario pide crear/generar/dibujar un diagrama (ej: "hacé un diagrama de un sistema \
@@ -142,6 +147,11 @@ multiplicidades, generalizaciones, composiciones…) según el dominio descrito.
 - Convención para relaciones: en AGREGACION/COMPOSICION "origen" es el todo (donde va el \
 rombo) y "destino" la parte; en GENERALIZACION/REALIZACION "origen" es la hija/ \
 implementadora y "destino" el padre/la interfaz.
+- Para una relación de muchos a muchos con clase intermedia (tabla intermedia / clase de \
+asociación, ej. Alumno M:N Curso con Inscripcion): crea la clase intermedia como clase \
+normal (con sus atributos) y UNA SOLA relación entre las dos clases participantes con \
+las multiplicidades reales (ej. "1..*" y "1..*") y "clase_asociacion": "Inscripcion". \
+NO inventes dos relaciones pasando por la intermedia.
 - Tipos de relación válidos: ASOCIACION, AGREGACION, COMPOSICION, DEPENDENCIA, \
 GENERALIZACION, REALIZACION.
 - Tipos de dato habituales: String, Integer, Float, Double, Boolean, Date, DateTime.
@@ -464,6 +474,11 @@ def normalizar_diagrama_ia(
                 ),
                 "rol_origen": _texto_o_none(r_raw.get("rol_origen"), 100),
                 "rol_destino": _texto_o_none(r_raw.get("rol_destino"), 100),
+                # Clase de asociación (tabla intermedia M:N): debe existir
+                # como clase del diagrama; si no existe, se descarta.
+                "clase_asociacion": _resolver_clase_asociacion(
+                    r_raw.get("clase_asociacion"), nombre_lower_a_nombre
+                ),
             }
         )
 
@@ -551,3 +566,19 @@ def _resolver_clase(
         if re.sub(r"[\s_]+", "", existente) == compacto:
             return canonico
     return None
+
+
+def _resolver_clase_asociacion(
+    valor: Any, nombre_lower_a_nombre: dict[str, str]
+) -> Optional[str]:
+    """
+    Resuelve el campo `clase_asociacion` de una relación (nombre de la
+    clase intermedia M:N). Devuelve None si no viene o si la clase no
+    existe en el diagrama (no es un error: simplemente no aplica).
+    """
+    if valor is None:
+        return None
+    s = str(valor).strip()
+    if not s or s.lower() in ("none", "null", "n/a"):
+        return None
+    return _resolver_clase(s, nombre_lower_a_nombre)
